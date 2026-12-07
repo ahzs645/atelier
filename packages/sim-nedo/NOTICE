@@ -1,0 +1,12 @@
+Neural Deformable Optimizer (NeDO)
+Jingyu Zhou and contributors
+https://github.com/zhojyu/nedo
+Pinned upstream revision d8584335350e9171096d852378e55f47f60b82b8
+
+The FP32 weight data is repacked from checkpoints/2026-12-05.pt.
+The WebGPU network and surface energy implementations adapt nedo/nn/network.py
+and nedo/energy/kernels.py from the Apache-2.0 release. The original repository
+and license are available at the URL above.
+
+The adapted DAT logic in contact.ts includes work originally developed by
+The Newton Developers (Copyright 2025–2026), Apache-2.0.

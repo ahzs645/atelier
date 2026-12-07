@@ -199,6 +199,16 @@ importers:
       three:
         specifier: ^0.181.2
         version: 0.181.2
+  packages/sim-nedo:
+    dependencies:
+      '@atelier/sim':
+        specifier: workspace:*
+        version: link:../sim
+    devDependencies:
+      '@webgpu/types':
+        specifier: ^0.1.70
+        version: 0.1.71
+
 
 packages:
 

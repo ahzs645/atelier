@@ -1,0 +1,21 @@
+{
+  "name": "@atelier/sim-nedo",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "weights",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "devDependencies": {
+    "@webgpu/types": "^0.1.70"
+  },
+  "dependencies": {
+    "@atelier/sim": "workspace:*"
+  }
+}

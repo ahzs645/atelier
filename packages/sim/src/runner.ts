@@ -35,6 +35,7 @@ export class SolverRunner<TState> {
   readonly #intervalMs: number;
   readonly #dt: number;
   readonly #listeners = new Set<(state: TState) => void>();
+  readonly #errorListeners = new Set<(error: unknown) => void>();
   #active = false;
   #disposed = false;
   #version = 0;
@@ -81,11 +82,20 @@ export class SolverRunner<TState> {
     };
   }
 
+  onError(fn: (error: unknown) => void): () => void {
+    if (this.#disposed) return () => undefined;
+    this.#errorListeners.add(fn);
+    return () => {
+      this.#errorListeners.delete(fn);
+    };
+  }
+
   dispose(): void {
     if (this.#disposed) return;
     this.stop();
     this.#disposed = true;
     this.#listeners.clear();
+    this.#errorListeners.clear();
     this.#handle.dispose();
   }
 
@@ -102,8 +112,10 @@ export class SolverRunner<TState> {
       const startedAt = Date.now();
       try {
         await this.#handle.step(this.#dt);
-      } catch {
+      } catch (error) {
+        if (version !== this.#version || this.#disposed) continue;
         this.stop();
+        for (const listener of [...this.#errorListeners]) listener(error);
         return;
       }
       if (

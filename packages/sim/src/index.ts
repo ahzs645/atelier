@@ -37,6 +37,29 @@ export type {
   PreparedGarment,
 } from "./garment";
 export {
+  nedoReferenceContact,
+  nedoReferenceMaterial,
+  prepareDeformableSurface,
+  surfaceLengthScale,
+  validatePreparedDeformableSurface,
+  vertexSurfaceAttachment,
+} from "./surface";
+export type {
+  PrepareDeformableSurfaceInput,
+  PreparedDeformableSurface,
+  SurfaceAttachment,
+  SurfaceCollider,
+  SurfaceCollision,
+  SurfaceCreaseTarget,
+  SurfaceHinge,
+  SurfaceMaterial,
+  SurfacePiece,
+  SurfaceProvenance,
+  SurfaceSeam,
+} from "./surface";
+export { createNedoReferenceJob, readNedoReferenceResult } from "./nedoReference";
+export type { NedoReferenceJob, NedoReferenceResult, NedoReferenceStep } from "./nedoReference";
+export {
   createWorkerSteadySolverPlugin,
   serveSteadySolverPlugin,
 } from "./worker";

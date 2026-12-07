@@ -39,6 +39,7 @@ class FakeSolver implements SolverHandle<State> {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe("SolverRunner", () => {
@@ -82,6 +83,28 @@ describe("SolverRunner", () => {
     runner.dispose();
   });
 
+  it("publishes a failed step to error listeners before allowing a restart", async () => {
+    vi.useFakeTimers();
+    const solver = new FakeSolver();
+    const error = new Error("device lost");
+    const failedStep = vi.spyOn(solver, "step").mockImplementationOnce(() => { throw error; });
+    const runner = new SolverRunner(solver);
+    const failed = vi.fn();
+    const frame = vi.fn();
+    runner.onError(failed);
+    runner.onFrame(frame);
+    runner.start();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(failed).toHaveBeenCalledWith(error);
+    expect(frame).not.toHaveBeenCalled();
+    expect(runner.running).toBe(false);
+    failedStep.mockRestore();
+    runner.start();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(frame).toHaveBeenCalledWith({ steps: 1 });
+    runner.dispose();
+  });
+
   it("dispose is idempotent and permanently stops the loop", async () => {
     vi.useFakeTimers();
     const solver = new FakeSolver();
@@ -107,6 +130,26 @@ describe("WebGPU acquisition in Node", () => {
     expect(isWebGPUAvailable()).toBe(false);
     expect(await requestDevice()).toBeNull();
     expect(webgpuUnavailableReason()).toMatch(/WebGPU is not/);
+  });
+
+  it("deduplicates compatible requests and replaces a lost device", async () => {
+    let lose!: (info: { reason: string; message: string }) => void;
+    const first = { lost: new Promise(resolve => { lose = resolve; }) };
+    const second = { lost: new Promise(() => {}) };
+    const request = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    vi.stubGlobal("navigator", { gpu: {
+      requestAdapter: async () => ({
+        requestDevice: request, features: new Set(), limits: { maxStorageBufferBindingSize: 4096 },
+      }),
+    } });
+    const requirements = { requiredLimits: { maxStorageBufferBindingSize: 1024 } };
+    expect(await Promise.all([requestDevice(requirements), requestDevice(requirements)])).toEqual([first, first]);
+    expect(request).toHaveBeenCalledTimes(1);
+    lose({ reason: "destroyed", message: "test loss" });
+    await Promise.resolve();
+    expect(await requestDevice(requirements)).toBe(second);
+    expect(await requestDevice({ requiredLimits: { maxStorageBufferBindingSize: 8192 } })).toBeNull();
+    expect(webgpuUnavailableReason()).toContain("maxStorageBufferBindingSize");
   });
 });
 

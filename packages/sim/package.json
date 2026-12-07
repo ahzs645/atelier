@@ -5,7 +5,9 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
-    "./garment": "./src/garment.ts"
+    "./garment": "./src/garment.ts",
+    "./surface": "./src/surface.ts",
+    "./nedo-reference": "./src/nedoReference.ts"
   },
   "types": "./src/index.ts",
   "files": [

@@ -1,7 +1,6 @@
 /// <reference types="@webgpu/types" />
 
-let cachedDevice: GPUDevice | null = null;
-let pendingDevice: Promise<GPUDevice | null> | null = null;
+const devices = new Map<string, Promise<GPUDevice | null>>();
 let unavailableReason: string | null = null;
 
 function environmentReason(): string | null {
@@ -34,6 +33,7 @@ function errorMessage(error: unknown): string {
 
 async function acquireDevice(
   required: readonly string[],
+  requiredLimits: Record<string, number>,
 ): Promise<GPUDevice | null> {
   const reason = environmentReason();
   if (reason) {
@@ -54,12 +54,23 @@ async function acquireDevice(
         `Required WebGPU feature "${missing}" is unavailable.`;
       return null;
     }
-    const device = await adapter.requestDevice({
+    for (const [limit, value] of Object.entries(requiredLimits)) {
+      if (!Number.isSafeInteger(value) || value <= 0 || !(limit in adapter.limits)) {
+        unavailableReason = `Invalid required WebGPU limit "${limit}".`;
+        return null;
+      }
+      const supported = adapter.limits[limit as keyof GPUSupportedLimits];
+      const meets = typeof supported === "number" &&
+        (limit.startsWith("min") ? supported <= value : supported >= value);
+      if (!meets) {
+        unavailableReason = `WebGPU limit "${limit}" is ${supported}, requested ${value}.`;
+        return null;
+      }
+    }
+    return await adapter.requestDevice({
       requiredFeatures: required as readonly GPUFeatureName[],
+      requiredLimits,
     });
-    cachedDevice = device;
-    unavailableReason = null;
-    return device;
   } catch (error: unknown) {
     unavailableReason = `WebGPU device request failed: ${errorMessage(error)}`;
     return null;
@@ -71,32 +82,25 @@ async function acquireDevice(
  * features are recoverable and return null; call webgpuUnavailableReason().
  */
 export async function requestDevice(
-  opts: { required?: string[] } = {},
+  opts: { required?: string[]; requiredLimits?: Record<string, number> } = {},
 ): Promise<GPUDevice | null> {
   const required = [...new Set(opts.required ?? [])].sort();
-  if (cachedDevice) {
-    const missing = missingFeature(cachedDevice.features, required);
-    if (!missing) {
-      unavailableReason = null;
-      return cachedDevice;
-    }
-    unavailableReason =
-      `Cached WebGPU device does not provide required feature "${missing}".`;
-    return null;
-  }
-  if (!pendingDevice) {
-    pendingDevice = acquireDevice(required).finally(() => {
-      pendingDevice = null;
+  const limits = Object.entries(opts.requiredLimits ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const key = JSON.stringify([required, limits]);
+  let pending = devices.get(key);
+  if (!pending) {
+    pending = acquireDevice(required, Object.fromEntries(limits)).then(device => {
+      if (!device) devices.delete(key);
+      else void device.lost.then(info => {
+        devices.delete(key);
+        unavailableReason = info.message || `WebGPU device lost (${info.reason}).`;
+      });
+      return device;
     });
+    devices.set(key, pending);
   }
-  const device = await pendingDevice;
-  if (!device) return null;
-  const missing = missingFeature(device.features, required);
-  if (missing) {
-    unavailableReason =
-      `Cached WebGPU device does not provide required feature "${missing}".`;
-    return null;
-  }
+  const device = await pending;
+  if (device) unavailableReason = null;
   return device;
 }
 

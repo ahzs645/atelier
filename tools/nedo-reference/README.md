@@ -1,0 +1,97 @@
+# NeDO surface trials
+
+The shared SI scene carries independent rest and current positions, lumped physical
+mass, pins, piece ranges, weighted stitch anchors, and the collision configuration.
+Seamer and Knitterer export jobs using the released isotropic cloth law and a
+100 N/m trial stitch stiffness. LeatherCad exports the coupled surface and offers a
+nominal leather trial with thickness-scaled mass, elastic and hinge terms, skiving,
+and offset seam anchors.
+
+## Application entry points
+
+**Run WebGPU trial** solves locally in a WebGPU-capable browser, including on
+macOS. The optional Python/CUDA benchmark below requires Linux and an NVIDIA GPU.
+
+- **Seamer Studio** — open the 3D view and **Simulation controls → NeDO**. Run
+  the WebGPU trial from the arranged panels. An accepted trial is displayed in
+  the viewport after Seamer checks the predictor and every optimizer interval.
+  Export and import are available for offline comparisons.
+- **Knitterer** — open **Garment studio → Reference templates**, load a template,
+  and choose **NeDO WebGPU**. The trial uses the template's
+  original seed, optional upper-edge support and current wearer. The worker reports
+  the reference-cloth strain and contact audit, plus NeDO energy and residual.
+- **LeatherCad** — open **3D Preview → Assembled**. **Export coupled surface**
+  downloads the common assembly mesh. **Run coupled WebGPU trial** solves the
+  visible panels together. Moving a panel or changing sewing progress invalidates
+  the assembly solve. Panel coordinates and local thickness map back to the preview
+  meshes.
+
+Browser trials use the released FP32 neural optimizer in WebGPU. The physical
+forces, body queries, collision candidate search and division-plane truncation
+run on the CPU. Closed colliders use mesh containment for signed clearance, and
+open colliders use their oriented faces. Tests use a 1/300 s physical timestep
+and 30 optimizer iterations per step. Trace export is intended for small scenes.
+It records every optimizer iterate and can be large.
+
+## Optional Python/CUDA benchmark
+
+For an offline comparison, use the upstream CUDA environment and the pinned
+checkout below.
+
+```sh
+git clone https://github.com/zhojyu/nedo.git /path/to/nedo
+git -C /path/to/nedo checkout --detach d8584335350e9171096d852378e55f47f60b82b8
+python -B tools/nedo-reference/run.py garment.nedo-job.json garment.nedo-result.json \
+  --upstream /path/to/nedo --trace
+```
+
+The runner checks the checkout and checkpoint digests. Its trace uses the
+released FP32 graph network and explicitly enables DAT, automatic contact pair
+capacity and fixed pins. It preserves the exported vertex order. Import uses a
+SHA-256 match against the exact job bytes. Leave the exported JSON formatting
+intact. The report includes per-step energy, free-vertex gradient RMS, seam gap,
+candidate pair counts and sampled body clearance.
+
+Run with `--check` to check the job and stock capabilities without CUDA.
+On a host without CUDA, `--cpu-probe` uses Warp CPU launches and the Triton
+interpreter on small fixtures. The tested CPU environment used Python 3.12,
+PyTorch 2.8.0 CPU, NumPy 2.2.6, Triton 3.4.0, Warp 1.20.0, SciPy, PyYAML and
+trimesh. CPU probe results carry a different backend identifier than CUDA
+results and are suitable for correctness comparisons.
+
+## Validate the browser implementation
+
+Compile the packages and run the focused tests from Atelier.
+
+```sh
+pnpm typecheck
+pnpm exec vitest run packages/sim packages/sim-nedo
+node examples/minimal/node_modules/vite/bin/vite.js --host 127.0.0.1
+```
+
+Open `/tools/nedo-reference/browser-validation.html` on that Vite server in a
+WebGPU browser. The check compares the published checkpoint's PyTorch FP32
+updates and log scales, then compares a hanging patch, sewn pair and static
+collider against 30-step CPU probe trajectories with the released seam exclusions.
+Application trials retain divider planes near sewn seams for independent geometry
+checking. The parity tolerances are
+0.5 mm maximum coordinate error and 0.05 mm maximum seam-gap error on these
+small fixtures.
+
+The Seamer fixture test can produce its hanging-patch and sewn-pair jobs in a
+scratch directory. Set `NEDO_FIXTURE_DIR` to that directory and run
+`src/lib/scene/nedoReference.test.ts`. Run the reference with `--trace`, naming
+the outputs `authored-hanging-patch.result.json` and
+`authored-sewn-pair.result.json`. Set `NEDO_CHECK_RESULTS=1` to exercise the
+application's replay gate on those files.
+
+The application browser tests run the actual trial controls and check that the
+apps publish a result. From Seamer Studio, run
+`pnpm run test:e2e:webgpu e2e/nedo-webgpu.spec.ts`. For Knitterer, start the app
+with `npm run dev`, then run `npm run test:reference-templates:webgpu` in a second
+terminal. Both tests use WebGPU. Their browser launchers select Metal on macOS
+and SwiftShader in Linux headless tests.
+
+The CUDA benchmark still needs a run on NVIDIA hardware. Moving avatars and live
+manipulation, staged assembly, calibrated leather and knit properties, native knit
+topology and yarn mechanics, and desktop/mobile performance need separate validation.

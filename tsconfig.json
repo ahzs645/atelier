@@ -7,6 +7,7 @@
     { "path": "packages/render" },
     { "path": "packages/io" },
     { "path": "packages/sim" },
+    { "path": "packages/sim-nedo" },
     { "path": "packages/react" },
     { "path": "packages/svelte" },
     { "path": "examples/minimal" }
