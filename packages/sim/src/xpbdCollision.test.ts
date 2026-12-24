@@ -173,6 +173,73 @@ describe("triangle collider topology", () => {
  * against a brute-force minimisation over the triangle, which knows nothing
  * about Eberly.
  */
+describe("triangle collider contacts", () => {
+  /** Flat unit grid at y = 0 plus one free particle, `scale` units to a cell. */
+  const overGrid = (cells: number, scale: number, height: number) => {
+    const positions: number[] = [];
+    const triangles: number[] = [];
+    for (let j = 0; j <= cells; j += 1) {
+      for (let i = 0; i <= cells; i += 1) positions.push(i * scale, 0, j * scale);
+    }
+    const at = (i: number, j: number) => j * (cells + 1) + i;
+    for (let j = 0; j < cells; j += 1) {
+      for (let i = 0; i < cells; i += 1) {
+        triangles.push(at(i, j), at(i, j + 1), at(i + 1, j));
+        triangles.push(at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
+      }
+    }
+    const pinned = positions.length / 3;
+    positions.push((cells / 2 + 0.3) * scale, height, (cells / 2 + 0.3) * scale);
+    const masses = new Array<number>(pinned).fill(0);
+    masses.push(1);
+    return { state: createClothState(positions, masses), triangles, particle: pinned };
+  };
+
+  it("keeps the nearest triangles when more are in reach than it has room for", () => {
+    const { state, triangles, particle } = overGrid(12, 1, 0.1);
+    const collider = createTriangleCollider({
+      triangles,
+      config: { thickness: 0.5, searchRadius: 5, maxContactsPerParticle: 4, keepContacts: "nearest" },
+    });
+    collider.gather(state);
+    for (let pass = 0; pass < 40; pass += 1) collider.apply(state);
+    expect(state.positions[particle * 3 + 1]).toBeGreaterThan(0.45);
+  });
+
+  it("holds a face contact at any scale", () => {
+    // The same scene in centimetres and in metres: small triangles in metres
+    // have areas that an absolute threshold takes for degenerate.
+    for (const scale of [1, 0.005]) {
+      const { state, triangles, particle } = overGrid(8, scale, 0.1 * scale);
+      const collider = createTriangleCollider({
+        triangles,
+        // No edge contact, so only the face can push.
+        config: { thickness: 0.3 * scale, edgeThickness: 0, searchRadius: scale },
+      });
+      collider.gather(state);
+      for (let pass = 0; pass < 40; pass += 1) collider.apply(state);
+      expect(state.positions[particle * 3 + 1] / scale).toBeGreaterThan(0.28);
+    }
+  });
+
+  it("gives the same contacts for a surface it is told never moves", () => {
+    const run = (staticTriangles: boolean) => {
+      const { state, triangles } = overGrid(8, 1, 0.1);
+      const collider = createTriangleCollider({
+        triangles,
+        staticTriangles,
+        config: { thickness: 0.3 },
+      });
+      for (let pass = 0; pass < 5; pass += 1) {
+        collider.gather(state);
+        collider.apply(state);
+      }
+      return Array.from(state.positions);
+    };
+    expect(run(true)).toEqual(run(false));
+  });
+});
+
 describe("closestPointOnTriangle", () => {
   const TRIANGLE = [0, 0, 0, 4, 0, 0, 0, 3, 0] as const;
 

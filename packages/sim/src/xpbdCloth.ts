@@ -18,6 +18,8 @@
  * larger is softer, in the caller's units squared.
  */
 
+import { length3 } from "./length3";
+
 export interface XpbdClothState {
   readonly count: number;
   /** xyz per particle. */
@@ -238,7 +240,7 @@ export function dihedralAngle(
   const ex = hingeB[0] - hingeA[0];
   const ey = hingeB[1] - hingeA[1];
   const ez = hingeB[2] - hingeA[2];
-  const edgeLen = Math.hypot(ex, ey, ez);
+  const edgeLen = length3(ex, ey, ez);
   if (edgeLen < NORMAL_EPSILON) return 0;
   const ahx = a[0] - hingeA[0];
   const ahy = a[1] - hingeA[1];
@@ -258,8 +260,8 @@ export function dihedralAngle(
   let n2x = bgy * bhz - bgz * bhy;
   let n2y = bgz * bhx - bgx * bhz;
   let n2z = bgx * bhy - bgy * bhx;
-  const n1Len = Math.hypot(n1x, n1y, n1z);
-  const n2Len = Math.hypot(n2x, n2y, n2z);
+  const n1Len = length3(n1x, n1y, n1z);
+  const n2Len = length3(n2x, n2y, n2z);
   if (n1Len < NORMAL_EPSILON || n2Len < NORMAL_EPSILON) return 0;
   n1x /= n1Len;
   n1y /= n1Len;
@@ -287,7 +289,7 @@ function solveDistance(
   const dx = positions[ao] - positions[bo];
   const dy = positions[ao + 1] - positions[bo + 1];
   const dz = positions[ao + 2] - positions[bo + 2];
-  const length = Math.hypot(dx, dy, dz);
+  const length = length3(dx, dy, dz);
   if (length <= LENGTH_EPSILON) return;
   if (constraint.oneSided && length <= constraint.restLength) return;
 
@@ -324,7 +326,7 @@ function solveAnchor(
   const dx = positions[offset] - constraint.targetX;
   const dy = positions[offset + 1] - constraint.targetY;
   const dz = positions[offset + 2] - constraint.targetZ;
-  const distance = Math.hypot(dx, dy, dz);
+  const distance = length3(dx, dy, dz);
   if (distance <= LENGTH_EPSILON) return;
   const alphaTilde = constraint.compliance / (dt * dt);
   const deltaLambda = -(distance + alphaTilde * constraint.lambda) / (w + alphaTilde);
@@ -382,7 +384,7 @@ function solveBend(
     let ex = positions[go] - hax;
     let ey = positions[go + 1] - hay;
     let ez = positions[go + 2] - haz;
-    const edgeLen = Math.hypot(ex, ey, ez);
+    const edgeLen = length3(ex, ey, ez);
     if (edgeLen < NORMAL_EPSILON) return;
     ex /= edgeLen;
     ey /= edgeLen;
@@ -406,8 +408,8 @@ function solveBend(
     let n2x = p2hby * p2haz - p2hbz * p2hay;
     let n2y = p2hbz * p2hax - p2hbx * p2haz;
     let n2z = p2hbx * p2hay - p2hby * p2hax;
-    const n1Len = Math.hypot(n1x, n1y, n1z);
-    const n2Len = Math.hypot(n2x, n2y, n2z);
+    const n1Len = length3(n1x, n1y, n1z);
+    const n2Len = length3(n2x, n2y, n2z);
     if (n1Len < NORMAL_EPSILON || n2Len < NORMAL_EPSILON) return;
     n1x /= n1Len;
     n1y /= n1Len;
@@ -472,7 +474,7 @@ function solveBend(
   const dx = positions[ao] - positions[bo];
   const dy = positions[ao + 1] - positions[bo + 1];
   const dz = positions[ao + 2] - positions[bo + 2];
-  const dist = Math.hypot(dx, dy, dz);
+  const dist = length3(dx, dy, dz);
   if (dist < 1e-7) return;
   const compliance =
     dist > constraint.restLength ? constraint.complianceBeyond : constraint.compliance;
@@ -529,7 +531,7 @@ export function stepXpbdCloth(
       velocities[offset] *= damping;
       velocities[offset + 1] *= damping;
       velocities[offset + 2] *= damping;
-      const speed = Math.hypot(
+      const speed = length3(
         velocities[offset],
         velocities[offset + 1],
         velocities[offset + 2],
@@ -619,7 +621,7 @@ export function settleXpbdCloth(
     maxDisplacement = 0;
     for (let index = 0; index < state.count; index += 1) {
       const offset = index * 3;
-      const moved = Math.hypot(
+      const moved = length3(
         state.positions[offset] - before[offset],
         state.positions[offset + 1] - before[offset + 1],
         state.positions[offset + 2] - before[offset + 2],

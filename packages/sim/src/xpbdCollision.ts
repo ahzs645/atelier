@@ -26,6 +26,7 @@
  * get rest positions far from the cloth's.
  */
 
+import { length3 } from "./length3";
 import type { XpbdClothState, XpbdCollider } from "./xpbdCloth";
 
 export interface TriangleCollisionConfig {
@@ -46,11 +47,24 @@ export interface TriangleCollisionConfig {
   restMinDistance?: number;
   /** Candidate triangles kept per particle. Default 16. */
   maxContactsPerParticle?: number;
+  /**
+   * What a particle with more candidates in reach than that keeps: the first
+   * ones the cells yield (the default), or the nearest. Against a mesh finer
+   * than the search radius, "first" can leave out the very face the particle
+   * is touching; "nearest" ranks them, and costs time only where a list
+   * overflows. Opt-in because it changes how deep a forced contact settles.
+   */
+  keepContacts?: "first" | "nearest";
   /** Hash table size = multiplier × triangle count + 1. Default 5. */
   hashTableMultiplier?: number;
 }
 
 export interface TriangleCollisionParams {
+  /**
+   * The triangles never move (a posed body, a table), so their hash is built
+   * once and reused. Particle contacts are still gathered every substep.
+   */
+  staticTriangles?: boolean;
   /** Vertex index triplets over the state's particles. */
   triangles: ArrayLike<number>;
   /**
@@ -249,6 +263,7 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
   const searchRadius = config.searchRadius ?? thickness * 2;
   const restMinDistance = config.restMinDistance ?? searchRadius * 3;
   const maxContacts = Math.max(1, config.maxContactsPerParticle ?? 16);
+  const keepNearest = config.keepContacts === "nearest";
   const hashTableSize = Math.max(
     1,
     Math.floor((config.hashTableMultiplier ?? 5) * triangleCount) + 1,
@@ -266,6 +281,7 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
     ? Float32Array.from(params.triangleOutsideSign as ArrayLike<number>)
     : null;
   const skipParticle = params.skipParticle;
+  let hashBuilt = false;
 
   // Triangle AABBs, xyz min then xyz max. Hashing the whole box — not the
   // centroid, as the GPU original does — is what lets one large rigid face
@@ -280,6 +296,9 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
   let nearTriangles = new Int32Array(0);
   let corrections = new Float32Array(0);
   const closest = new Float64Array(3);
+  // Squared distance to each kept candidate, filled only once a particle has
+  // more candidates than room.
+  const nearGaps = new Float64Array(maxContacts);
 
   // Topology, built once from the triangle list: `neighbourStamp[v] === p + 1`
   // means v is in particle p's closed one-ring. Each particle rewrites its own
@@ -296,8 +315,26 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
     return dx * dx + dy * dy >= restMinDistance * restMinDistance;
   };
 
+  const squaredGap = (positions: Float32Array, particle: number, tri: number): number => {
+    const v0 = triangles[tri * 3] * 3;
+    const v1 = triangles[tri * 3 + 1] * 3;
+    const v2 = triangles[tri * 3 + 2] * 3;
+    const px = positions[particle * 3];
+    const py = positions[particle * 3 + 1];
+    const pz = positions[particle * 3 + 2];
+    closestPointOnTriangle(
+      positions[v0], positions[v0 + 1], positions[v0 + 2],
+      positions[v1], positions[v1 + 1], positions[v1 + 2],
+      positions[v2], positions[v2 + 1], positions[v2 + 2],
+      px, py, pz,
+      closest,
+    );
+    const dx = px - closest[0], dy = py - closest[1], dz = pz - closest[2];
+    return dx * dx + dy * dy + dz * dz;
+  };
+
   const gather = (state: XpbdClothState): void => {
-    const { positions, count } = state;
+    const { positions, inverseMasses, count } = state;
     if (nearTriangles.length !== count * maxContacts) {
       nearTriangles = new Int32Array(count * maxContacts);
       corrections = new Float32Array(count * 3);
@@ -305,67 +342,72 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
     nearTriangles.fill(0);
     if (triangleCount === 0) return;
 
-    for (let t = 0; t < triangleCount; t += 1) {
-      const a = triangles[t * 3] * 3;
-      const b = triangles[t * 3 + 1] * 3;
-      const c = triangles[t * 3 + 2] * 3;
-      for (let axis = 0; axis < 3; axis += 1) {
-        triangleBounds[t * 6 + axis] = Math.min(
-          positions[a + axis],
-          positions[b + axis],
-          positions[c + axis],
-        );
-        triangleBounds[t * 6 + 3 + axis] = Math.max(
-          positions[a + axis],
-          positions[b + axis],
-          positions[c + axis],
-        );
+    if (!params.staticTriangles || !hashBuilt) {
+      for (let t = 0; t < triangleCount; t += 1) {
+        const a = triangles[t * 3] * 3;
+        const b = triangles[t * 3 + 1] * 3;
+        const c = triangles[t * 3 + 2] * 3;
+        for (let axis = 0; axis < 3; axis += 1) {
+          triangleBounds[t * 6 + axis] = Math.min(
+            positions[a + axis],
+            positions[b + axis],
+            positions[c + axis],
+          );
+          triangleBounds[t * 6 + 3 + axis] = Math.max(
+            positions[a + axis],
+            positions[b + axis],
+            positions[c + axis],
+          );
+        }
       }
-    }
 
-    // Counting sort of (triangle, cell) entries over every cell each
-    // triangle's box overlaps.
-    cellStart.fill(0);
-    let entryCount = 0;
-    for (let t = 0; t < triangleCount; t += 1) {
-      const x0 = cellIndex(triangleBounds[t * 6]);
-      const y0 = cellIndex(triangleBounds[t * 6 + 1]);
-      const z0 = cellIndex(triangleBounds[t * 6 + 2]);
-      const x1 = cellIndex(triangleBounds[t * 6 + 3]);
-      const y1 = cellIndex(triangleBounds[t * 6 + 4]);
-      const z1 = cellIndex(triangleBounds[t * 6 + 5]);
-      for (let xi = x0; xi <= x1; xi += 1) {
-        for (let yi = y0; yi <= y1; yi += 1) {
-          for (let zi = z0; zi <= z1; zi += 1) {
-            cellStart[hashCoords(xi, yi, zi, hashTableSize) + 1] += 1;
-            entryCount += 1;
+      // Counting sort of (triangle, cell) entries over every cell each
+      // triangle's box overlaps.
+      cellStart.fill(0);
+      let entryCount = 0;
+      for (let t = 0; t < triangleCount; t += 1) {
+        const x0 = cellIndex(triangleBounds[t * 6]);
+        const y0 = cellIndex(triangleBounds[t * 6 + 1]);
+        const z0 = cellIndex(triangleBounds[t * 6 + 2]);
+        const x1 = cellIndex(triangleBounds[t * 6 + 3]);
+        const y1 = cellIndex(triangleBounds[t * 6 + 4]);
+        const z1 = cellIndex(triangleBounds[t * 6 + 5]);
+        for (let xi = x0; xi <= x1; xi += 1) {
+          for (let yi = y0; yi <= y1; yi += 1) {
+            for (let zi = z0; zi <= z1; zi += 1) {
+              cellStart[hashCoords(xi, yi, zi, hashTableSize) + 1] += 1;
+              entryCount += 1;
+            }
           }
         }
       }
-    }
-    for (let i = 0; i < hashTableSize; i += 1) cellStart[i + 1] += cellStart[i];
-    for (let i = 0; i < hashTableSize; i += 1) cellCursor[i] = cellStart[i];
-    if (sortedTriangles.length < entryCount) sortedTriangles = new Int32Array(entryCount);
-    for (let t = 0; t < triangleCount; t += 1) {
-      const x0 = cellIndex(triangleBounds[t * 6]);
-      const y0 = cellIndex(triangleBounds[t * 6 + 1]);
-      const z0 = cellIndex(triangleBounds[t * 6 + 2]);
-      const x1 = cellIndex(triangleBounds[t * 6 + 3]);
-      const y1 = cellIndex(triangleBounds[t * 6 + 4]);
-      const z1 = cellIndex(triangleBounds[t * 6 + 5]);
-      for (let xi = x0; xi <= x1; xi += 1) {
-        for (let yi = y0; yi <= y1; yi += 1) {
-          for (let zi = z0; zi <= z1; zi += 1) {
-            const h = hashCoords(xi, yi, zi, hashTableSize);
-            sortedTriangles[cellCursor[h]] = t;
-            cellCursor[h] += 1;
+      for (let i = 0; i < hashTableSize; i += 1) cellStart[i + 1] += cellStart[i];
+      for (let i = 0; i < hashTableSize; i += 1) cellCursor[i] = cellStart[i];
+      if (sortedTriangles.length < entryCount) sortedTriangles = new Int32Array(entryCount);
+      for (let t = 0; t < triangleCount; t += 1) {
+        const x0 = cellIndex(triangleBounds[t * 6]);
+        const y0 = cellIndex(triangleBounds[t * 6 + 1]);
+        const z0 = cellIndex(triangleBounds[t * 6 + 2]);
+        const x1 = cellIndex(triangleBounds[t * 6 + 3]);
+        const y1 = cellIndex(triangleBounds[t * 6 + 4]);
+        const z1 = cellIndex(triangleBounds[t * 6 + 5]);
+        for (let xi = x0; xi <= x1; xi += 1) {
+          for (let yi = y0; yi <= y1; yi += 1) {
+            for (let zi = z0; zi <= z1; zi += 1) {
+              const h = hashCoords(xi, yi, zi, hashTableSize);
+              sortedTriangles[cellCursor[h]] = t;
+              cellCursor[h] += 1;
+            }
           }
         }
       }
+
+      hashBuilt = true;
     }
 
     for (let index = 0; index < count; index += 1) {
-      if (skipParticle?.(index)) continue;
+      // `apply` never moves a pinned particle, so it needs no contacts.
+      if (inverseMasses[index] <= 0 || skipParticle?.(index)) continue;
       if (index < oneRings.vertexCount) {
         for (
           let slot = oneRings.start[index];
@@ -385,6 +427,7 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
       const y1 = cellIndex(py + searchRadius);
       const z1 = cellIndex(pz + searchRadius);
       let found = 0;
+      let ranked = false;
       outer: for (let xi = x0; xi <= x1; xi += 1) {
         for (let yi = y0; yi <= y1; yi += 1) {
           for (let zi = z0; zi <= z1; zi += 1) {
@@ -431,6 +474,24 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
               if (!restFar(index, v0) || !restFar(index, v1) || !restFar(index, v2)) {
                 continue;
               }
+              // Only `keepContacts: "nearest"` gets here with a full list.
+              let write = found;
+              if (found === maxContacts) {
+                if (!ranked) {
+                  ranked = true;
+                  for (let k = 0; k < maxContacts; k += 1) {
+                    const kept = Math.abs(nearTriangles[index * maxContacts + k]) - 2;
+                    nearGaps[k] = squaredGap(positions, index, kept);
+                  }
+                }
+                write = 0;
+                for (let k = 1; k < maxContacts; k += 1) {
+                  if (nearGaps[k] > nearGaps[write]) write = k;
+                }
+                const gap = squaredGap(positions, index, tri);
+                if (gap >= nearGaps[write]) continue;
+                nearGaps[write] = gap;
+              }
               const nx =
                 (positions[v1 * 3 + 1] - positions[v0 * 3 + 1]) *
                   (positions[v2 * 3 + 2] - positions[v0 * 3 + 2]) -
@@ -450,10 +511,10 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
                 (px - positions[v0 * 3]) * nx +
                 (py - positions[v0 * 3 + 1]) * ny +
                 (pz - positions[v0 * 3 + 2]) * nz;
-              nearTriangles[index * maxContacts + found] =
+              nearTriangles[index * maxContacts + write] =
                 side < 0 ? -(tri + 2) : tri + 2;
-              found += 1;
-              if (found >= maxContacts) break outer;
+              if (found < maxContacts) found += 1;
+              if (!keepNearest && found >= maxContacts) break outer;
             }
           }
         }
@@ -476,7 +537,7 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
     const tx = relX - normalX * normalDot;
     const ty = relY - normalY * normalDot;
     const tz = relZ - normalZ * normalDot;
-    const tLen = Math.hypot(tx, ty, tz);
+    const tLen = length3(tx, ty, tz);
     if (tLen <= 1e-6) return;
     const maxF = friction * penetration;
     const scale = -Math.min(tLen, maxF) / tLen;
@@ -583,8 +644,12 @@ export function createTriangleCollider(params: TriangleCollisionParams): XpbdCol
           (p1z - p0z) * (p2x - p0x) - (p1x - p0x) * (p2z - p0z);
         let nz =
           (p1x - p0x) * (p2y - p0y) - (p1y - p0y) * (p2x - p0x);
-        const nLen = Math.hypot(nx, ny, nz);
-        if (nLen < 1e-4) continue;
+        const nLen = length3(nx, ny, nz);
+        // Degenerate relative to its own edges, so metres work like centimetres.
+        const edgeSq =
+          (p1x - p0x) ** 2 + (p1y - p0y) ** 2 + (p1z - p0z) ** 2 +
+          (p2x - p0x) ** 2 + (p2y - p0y) ** 2 + (p2z - p0z) ** 2;
+        if (nLen <= 1e-5 * edgeSq) continue;
         nx = (nx / nLen) * normalFactor;
         ny = (ny / nLen) * normalFactor;
         nz = (nz / nLen) * normalFactor;
