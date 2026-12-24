@@ -95,3 +95,27 @@ and SwiftShader in Linux headless tests.
 The CUDA benchmark still needs a run on NVIDIA hardware. Moving avatars and live
 manipulation, staged assembly, calibrated leather and knit properties, native knit
 topology and yarn mechanics, and desktop/mobile performance need separate validation.
+
+## NeDO Web Sim 0.7.0 and this port
+
+[NeDO Web Sim](https://github.com/scottstts/NeDO-Web-Sim) 0.7.0 (`c212dd2`) was
+read against `packages/sim-nedo` on 2026-12-24. The port stays: the apps depend
+on these, and Web Sim does not offer them.
+
+1. `verifyStep(boundaries, frame)`, which shows the caller every projected
+   iterate. Web Sim runs a whole step on the GPU and exposes only its end.
+2. Separating planes between cloth and a static body. Its mesh collider only
+   pushes corners. A body added with `addAnimatedBody` and fully pinned does get
+   them; that held in one small trial and cost four times as much on a hat.
+3. Seams with a rest gap and weighted anchors on both sides. Its stitches join a
+   corner to a point on an edge, with no gap.
+4. The `leather-trial-v1` law: thickness for each corner, and hinge rest angles.
+5. Refusing a start that is crossed, touching or inside the body.
+6. Mass for each corner; it takes area and density.
+7. The state the apps check: energy by term, free-corner gradient, widest seam
+   gap and least body clearance.
+8. Stopping when contact capacity is exceeded; it grows its buffers and reports it.
+
+Web Sim has what the port lacks: the log-scale cap, the adaptive start of a
+step, moving bodies, and energies and contact on the GPU. It fits as a second
+solver for quick previews, checked against this one, not as a replacement.
