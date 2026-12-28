@@ -53,7 +53,7 @@ vi.mock('three/addons/postprocessing/EffectComposer.js', () => ({
   },
 }));
 
-vi.mock('three/addons/postprocessing/GTAOPass.js', () => ({
+vi.mock('./vendor/three-gtao/GTAOPass.js', () => ({
   GTAOPass: class {
     enabled = true;
     blendIntensity = 1;

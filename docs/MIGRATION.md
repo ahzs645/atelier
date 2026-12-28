@@ -112,7 +112,8 @@ npm scope is unclaimed as of writing but should be verified before it matters.
 
 **Outcome:** the workspace contains all seven packages, CI runs `pnpm typecheck`,
 `pnpm test`, and `pnpm lint`, and the lint gate enforces package boundaries plus a single
-three.js lockfile version. PackCAD and Seamer Studio both use three.js 0.181.2.
+three.js lockfile version. PackCAD uses three.js 0.188.0; Seamer Studio was last
+recorded here on 0.181.2.
 
 **Risk:** low. **Touches:** neither app's source, except the three upgrade.
 
@@ -274,7 +275,7 @@ Canvas2D makes hard (e.g. very large patterns where GPU rendering wins).
 ## 4. three.js reconciliation
 
 **Resolved.** The original audit compared legacy Packager on 0.181.2 with legacy Seamer on
-0.170.0. The current PackCAD and Seamer Studio forks both use three.js 0.181.2, as does
+0.170.0. Both forks then moved to 0.181.2, and PackCAD has since moved to 0.188.0, as has
 Atelier's workspace lockfile. `three` is a peer dependency of the engine entry points that
 accept three.js objects, and both Vite consumers deduplicate it. `pnpm lint` runs the
 single-version lockfile assertion.

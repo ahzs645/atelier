@@ -66,6 +66,11 @@ export default tseslint.config(
       "@typescript-eslint/consistent-type-imports": ["error", { prefer: "type-imports" }],
     },
   },
+  {
+    // Browser code copied from three.js, kept as published.
+    files: ["packages/viewport/src/vendor/**/*.js"],
+    languageOptions: { globals: { console: "readonly" } },
+  },
   noThree,
   ioBoundary,
   noFrameworksInEngine,
