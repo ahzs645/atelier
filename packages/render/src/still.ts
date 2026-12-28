@@ -259,6 +259,9 @@ function splitMultiMaterialMeshes(
   }
 }
 
+/** RAY_OFFSET in three-gpu-pathtracer's shaders. */
+const PATH_TRACER_RAY_STEP = 1e-4;
+
 export function prepareSceneForPathTracing(
   source: THREE.Scene,
   options: { preserveMaterialSides?: boolean } = {},
@@ -312,19 +315,17 @@ export function prepareSceneForPathTracing(
       sceneBounds.expandByObject(object, true);
     }
   });
-  const sceneDiagonal = sceneBounds.isEmpty()
-    ? 1
-    : sceneBounds.getSize(new THREE.Vector3()).length();
   // The interactive renderer uses polygon offset for print layers. A ray
   // tracer has no depth buffer, so coincident artwork and board triangles race
-  // for the same first hit. Use a scale-aware physical separation: large
-  // enough to survive BVH precision, but at most one hundredth of a scene unit
-  // so it remains visually inseparable from the substrate.
-  const printLayerOffset = THREE.MathUtils.clamp(
-    sceneDiagonal * 1e-3,
-    1e-3,
-    2e-2,
-  );
+  // for the same first hit, and the print needs a physical separation. The
+  // tracer continues each ray (largest coordinate + 1) * 1e-4 past the surface
+  // it hit, so a smaller gap would let a ray through clear artwork skip the
+  // board. Keep to twice that step: on thin card a larger gap would bring the
+  // print of a glued inside tab out through the wall in front of it.
+  const largestCoordinate = sceneBounds.isEmpty()
+    ? 0
+    : Math.max(...[...sceneBounds.min.toArray(), ...sceneBounds.max.toArray()].map(Math.abs));
+  const printLayerOffset = 2 * (largestCoordinate + 1) * PATH_TRACER_RAY_STEP;
   const ownedMaterials = new Set<THREE.Material>();
   const ownedGeometries = new Set<THREE.BufferGeometry>();
   splitMultiMaterialMeshes(scene, ownedGeometries);
@@ -349,10 +350,12 @@ export function prepareSceneForPathTracing(
     const sources = Array.isArray(object.material)
       ? object.material
       : [object.material];
+    // Pulled toward the camera, by a slope-scaled bias or by a constant one.
     const isOverlay = (material: THREE.Material): boolean =>
       material.transparent
       && material.polygonOffset
-      && material.polygonOffsetFactor < 0;
+      && (material.polygonOffsetFactor < 0
+        || (material.polygonOffsetFactor === 0 && material.polygonOffsetUnits < 0));
     if (sources.some(isOverlay)) {
       // Raster polygon offset has no equivalent in ray tracing. Give print or
       // decal layers a microscopic normal offset so their coplanar base mesh

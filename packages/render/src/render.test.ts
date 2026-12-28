@@ -114,6 +114,35 @@ describe('prepareSceneForPathTracing', () => {
     printMaterial.dispose();
   });
 
+  it('separates print that is biased by a constant only, by less than thin card', () => {
+    // PackCAD fits a package into three units; 0.1 mm card on an A4 sheet is 0.001 of one.
+    const scene = new THREE.Scene();
+    const geometry = new THREE.PlaneGeometry(3, 3);
+    const board = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial());
+    const print = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+      transparent: true,
+      polygonOffset: true,
+      polygonOffsetFactor: 0,
+      polygonOffsetUnits: -1,
+    }));
+    board.name = 'board';
+    print.name = 'print';
+    scene.add(board, print);
+
+    const prepared = prepareSceneForPathTracing(scene);
+    const height = (name: string): number => (prepared.scene.getObjectByName(name) as THREE.Mesh)
+      .geometry.getAttribute('position').getZ(0);
+    expect(height('board')).toBe(0);
+    // Farther than the tracer's own step past a surface, which is 2.5e-4 here.
+    expect(height('print')).toBeGreaterThan(2.5e-4);
+    expect(height('print')).toBeLessThan(0.001);
+
+    prepared.dispose();
+    geometry.dispose();
+    board.material.dispose();
+    print.material.dispose();
+  });
+
   it('separates back-side print in the opposite normal direction', () => {
     const scene = new THREE.Scene();
     const geometry = new THREE.BufferGeometry();
