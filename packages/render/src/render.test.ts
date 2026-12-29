@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as THREE from 'three';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { clampFireflies } from './denoise';
 import {
   prepareSceneForPathTracing,
@@ -112,6 +113,22 @@ describe('prepareSceneForPathTracing', () => {
     geometry.dispose();
     base.material.dispose();
     printMaterial.dispose();
+  });
+
+  it('drops transform gizmos from a scene whose class names were minified', () => {
+    const helper = new TransformControls(new THREE.PerspectiveCamera()).getHelper();
+    const name = Object.getOwnPropertyDescriptor(helper.constructor, 'name')!;
+    Object.defineProperty(helper.constructor, 'name', { ...name, value: 'q' });
+    try {
+      const source = new THREE.Scene();
+      source.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()), helper);
+      const prepared = prepareSceneForPathTracing(source);
+      expect(prepared.scene.children).toHaveLength(1);
+      expect(source.children).toContain(helper);
+      prepared.dispose();
+    } finally {
+      Object.defineProperty(helper.constructor, 'name', name);
+    }
   });
 
   it('separates print that is biased by a constant only, by less than thin card', () => {

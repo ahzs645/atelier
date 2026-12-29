@@ -112,8 +112,7 @@ npm scope is unclaimed as of writing but should be verified before it matters.
 
 **Outcome:** the workspace contains all seven packages, CI runs `pnpm typecheck`,
 `pnpm test`, and `pnpm lint`, and the lint gate enforces package boundaries plus a single
-three.js lockfile version. PackCAD uses three.js 0.188.0; Seamer Studio was last
-recorded here on 0.181.2.
+three.js lockfile version. PackCAD, Seamer Studio and LeatherCad use three.js 0.188.0.
 
 **Risk:** low. **Touches:** neither app's source, except the three upgrade.
 

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
+  isTransformControlsPart,
   prepareSceneForPathTracing,
   prepareStudioScene,
   type StillRenderSource,
@@ -49,7 +50,7 @@ export function createStillPreview(
   const snapshotGeometries = new Set<THREE.BufferGeometry>();
   const snapshotControls: THREE.Object3D[] = [];
   modelScene.traverse((object) => {
-    if (object.constructor.name.startsWith('TransformControls')) {
+    if (isTransformControlsPart(object)) {
       snapshotControls.push(object);
     } else if (object instanceof THREE.Mesh) {
       object.geometry = object.geometry.clone();
@@ -79,7 +80,7 @@ export function createStillPreview(
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = options.exposure ?? 0.6;
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   // Retina's 2x ratio quadruples the shaded pixel count. A 1.5x cap keeps the
   // composition preview crisp without making orbiting needlessly expensive;
   // the exported still continues to render at the requested full resolution.

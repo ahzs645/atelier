@@ -262,6 +262,16 @@ function splitMultiMaterialMeshes(
 /** RAY_OFFSET in three-gpu-pathtracer's shaders. */
 const PATH_TRACER_RAY_STEP = 1e-4;
 
+/**
+ * True for any object of a TransformControls gizmo. Uses three's own flags: a minified build
+ * renames the classes.
+ */
+export function isTransformControlsPart(object: THREE.Object3D): boolean {
+  return 'isTransformControlsRoot' in object
+    || 'isTransformControlsGizmo' in object
+    || 'isTransformControlsPlane' in object;
+}
+
 export function prepareSceneForPathTracing(
   source: THREE.Scene,
   options: { preserveMaterialSides?: boolean } = {},
@@ -275,7 +285,7 @@ export function prepareSceneForPathTracing(
   // owner and will throw while calculating cloned world matrices.
   const clonedControls: THREE.Object3D[] = [];
   scene.traverse((object) => {
-    if (object.constructor.name.startsWith('TransformControls')) {
+    if (isTransformControlsPart(object)) {
       clonedControls.push(object);
     }
   });
@@ -333,7 +343,7 @@ export function prepareSceneForPathTracing(
     // TransformControls adds an internal scene subtree whose cloned root no
     // longer has the private control reference used by updateMatrixWorld.
     // Gizmos are editor chrome in any case, so keep them out of stills.
-    if (object.constructor.name.startsWith('TransformControls')) {
+    if (isTransformControlsPart(object)) {
       return;
     }
     if (
