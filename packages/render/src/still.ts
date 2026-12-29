@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { WebGLPathTracer } from 'three-gpu-pathtracer';
 import { denoiseImage } from './denoise';
 import type { DenoiseQuality } from './denoise';
@@ -259,6 +260,45 @@ function splitMultiMaterialMeshes(
   }
 }
 
+/**
+ * Replaces each InstancedMesh with one mesh holding every copy. The path tracer reads only a mesh's
+ * own geometry, so it would draw a single copy, untransformed. Per-instance colours are not kept.
+ */
+function bakeInstancedMeshes(
+  scene: THREE.Scene,
+  ownedGeometries: Set<THREE.BufferGeometry>,
+): void {
+  const meshes: THREE.InstancedMesh[] = [];
+  scene.traverse((object) => {
+    if (object instanceof THREE.InstancedMesh) meshes.push(object);
+  });
+  const matrix = new THREE.Matrix4();
+  for (const mesh of meshes) {
+    if (mesh.count === 0) {
+      mesh.visible = false;
+      continue;
+    }
+    const copies = Array.from({ length: mesh.count }, (_, index) => {
+      mesh.getMatrixAt(index, matrix);
+      return mesh.geometry.clone().applyMatrix4(matrix);
+    });
+    const geometry = mergeGeometries(copies);
+    const copySize = (mesh.geometry.index ?? mesh.geometry.getAttribute('position')).count;
+    copies.forEach((copy, index) => {
+      for (const group of copy.groups) {
+        geometry.addGroup(index * copySize + group.start, group.count, group.materialIndex);
+      }
+      copy.dispose();
+    });
+    ownedGeometries.add(geometry);
+    const baked = new THREE.Mesh(geometry, mesh.material);
+    THREE.Object3D.prototype.copy.call(baked, mesh, false);
+    [...mesh.children].forEach((child) => baked.add(child));
+    mesh.parent?.add(baked);
+    mesh.removeFromParent();
+  }
+}
+
 /** RAY_OFFSET in three-gpu-pathtracer's shaders. */
 const PATH_TRACER_RAY_STEP = 1e-4;
 
@@ -290,6 +330,8 @@ export function prepareSceneForPathTracing(
     }
   });
   clonedControls.forEach((object) => object.removeFromParent());
+  const ownedGeometries = new Set<THREE.BufferGeometry>();
+  bakeInstancedMeshes(scene, ownedGeometries);
   // Raster shadow catchers and editor-only overlays are replaced by the
   // physical studio sweep below. Leaving the catcher in the scene both hides
   // it later (ShadowMaterial is unsupported by the tracer) and incorrectly
@@ -337,7 +379,6 @@ export function prepareSceneForPathTracing(
     : Math.max(...[...sceneBounds.min.toArray(), ...sceneBounds.max.toArray()].map(Math.abs));
   const printLayerOffset = 2 * (largestCoordinate + 1) * PATH_TRACER_RAY_STEP;
   const ownedMaterials = new Set<THREE.Material>();
-  const ownedGeometries = new Set<THREE.BufferGeometry>();
   splitMultiMaterialMeshes(scene, ownedGeometries);
   scene.traverse((object) => {
     // TransformControls adds an internal scene subtree whose cloned root no

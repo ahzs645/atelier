@@ -131,6 +131,40 @@ describe('prepareSceneForPathTracing', () => {
     }
   });
 
+  it('draws every copy of an instanced mesh where it stands', () => {
+    const source = new THREE.Scene();
+    const stitches = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial(), 2,
+    );
+    stitches.setMatrixAt(0, new THREE.Matrix4().makeTranslation(-5, 0, 0));
+    stitches.setMatrixAt(1, new THREE.Matrix4().makeScale(1, 0.1, 1).setPosition(5, 0, 0));
+    stitches.position.z = 2;
+    const parent = new THREE.Group();
+    parent.position.y = 3;
+    source.add(parent.add(stitches));
+    const prepared = prepareSceneForPathTracing(source);
+    const meshes: THREE.Mesh[] = [];
+    prepared.scene.traverse((object) => {
+      if (object instanceof THREE.Mesh) meshes.push(object);
+    });
+    expect(meshes).toHaveLength(1);
+    expect(meshes[0]).not.toBeInstanceOf(THREE.InstancedMesh);
+    expect(meshes[0].geometry.index!.count).toBe(2 * stitches.geometry.index!.count);
+    const vertices = meshes[0].geometry.getAttribute('position');
+    const boxes = [new THREE.Box3(), new THREE.Box3()];
+    for (let index = 0; index < vertices.count; index += 1) {
+      const point = new THREE.Vector3().fromBufferAttribute(vertices, index)
+        .applyMatrix4(meshes[0].matrixWorld);
+      boxes[point.x < 0 ? 0 : 1].expandByPoint(point);
+    }
+    expect(boxes[0].min.toArray()).toEqual([-5.5, 2.5, 1.5]);
+    expect(boxes[0].max.toArray()).toEqual([-4.5, 3.5, 2.5]);
+    expect(boxes[1].min.y).toBeCloseTo(2.95);
+    expect(boxes[1].max.y).toBeCloseTo(3.05);
+    expect(parent.children).toEqual([stitches]);
+    prepared.dispose();
+  });
+
   it('separates print that is biased by a constant only, by less than thin card', () => {
     // PackCAD fits a package into three units; 0.1 mm card on an A4 sheet is 0.001 of one.
     const scene = new THREE.Scene();
