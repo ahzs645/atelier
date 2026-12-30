@@ -184,14 +184,20 @@ class RunFitter {
   private readonly sums: Float64Array;
   private static readonly WIDTH = 9;
 
-  constructor(
-    readonly points: Polyline,
-    readonly closed: boolean,
-    readonly step: number,
-    readonly tolerance: number,
-    readonly minSamples: number,
-    readonly trim: number,
-  ) {
+  readonly points: Polyline;
+  readonly closed: boolean;
+  readonly step: number;
+  readonly tolerance: number;
+  readonly minSamples: number;
+  readonly trim: number;
+
+  constructor(points: Polyline, closed: boolean, step: number, tolerance: number, minSamples: number, trim: number) {
+    this.points = points;
+    this.closed = closed;
+    this.step = step;
+    this.tolerance = tolerance;
+    this.minSamples = minSamples;
+    this.trim = trim;
     this.count = points.length;
     const width = RunFitter.WIDTH;
     const length = closed ? this.count * 2 : this.count;
