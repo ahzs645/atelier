@@ -117,6 +117,12 @@ describe("the outline of an object in a photo", () => {
     expect(compare(fooled.paths[0], panel).worst).toBeGreaterThan(3);
   });
 
+  it("does not take the soft rim of a photo out of focus for a shadow", { timeout: 30000 }, () => {
+    const { signal, paths } = outlinesOf(photoOf({ ...rough, blur: 4 }));
+    expect(signal).toBe("brightness");
+    expect(compare(paths[0], panel).worst).toBeLessThan(0.3);
+  });
+
   it("finds a light object on a dark one, and says when it runs off the picture", { timeout: 30000 }, () => {
     const off = roundedRectangle(150, 60, 140, 70, 5);
     const { dark, paths } = outlinesOf(photoOf({ ground: [40, 38, 36], shapes: [{ loops: [off], colour: [214, 206, 190] }] }));

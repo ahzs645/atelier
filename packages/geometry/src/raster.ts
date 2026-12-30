@@ -305,24 +305,37 @@ function includesShadow(brightness: SeparatedImage, colour: SeparatedImage): boo
   if (!brightness.dark || colour.clarity < 0.93) return false;
   const { width, height } = brightness.field;
   const every = Math.max(1, Math.floor(Math.sqrt((width * height) / 60000)));
+  const rows = Math.ceil(height / every);
+  const first = new Float64Array(rows).fill(Infinity);
+  const last = new Float64Array(rows).fill(-Infinity);
   let object = 0;
-  let beyond = 0;
   let missing = 0;
-  for (let y = 0; y < height; y += every) {
-    let first = Infinity;
-    let last = -Infinity;
+  for (let row = 0; row < rows; row += 1) {
+    const y = row * every;
     for (let x = 0; x < width; x += every) {
       if (!(colour.field.data[y * width + x] > 0.5)) continue;
-      first = Math.min(first, x);
-      last = x;
+      first[row] = Math.min(first[row], x);
+      last[row] = x;
       object += 1;
       if (!(brightness.field.data[y * width + x] > 0.5)) missing += 1;
     }
+  }
+  // A photo out of focus has a soft rim all round, which is no shadow: only what lies clear of that counts.
+  const rim = Math.max(width, height) * 0.01;
+  const reach = Math.ceil(rim / every);
+  let beyond = 0;
+  for (let row = 0; row < rows; row += 1) {
+    let from = Infinity;
+    let to = -Infinity;
+    for (let near = Math.max(0, row - reach); near <= Math.min(rows - 1, row + reach); near += 1) {
+      from = Math.min(from, first[near]);
+      to = Math.max(to, last[near]);
+    }
     for (let x = 0; x < width; x += every) {
-      if ((x < first || x > last) && brightness.field.data[y * width + x] > 0.5) beyond += 1;
+      if ((x < from - rim || x > to + rim) && brightness.field.data[row * every * width + x] > 0.5) beyond += 1;
     }
   }
-  return beyond > object * 0.03 && missing < object * 0.1;
+  return beyond > object * 0.015 && missing < object * 0.1;
 }
 
 function separateSignal(raw: ScalarImage, signal: ImageSignal, blur: number, options: SeparateOptions): SeparatedImage {
