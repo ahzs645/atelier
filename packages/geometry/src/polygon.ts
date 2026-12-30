@@ -136,6 +136,29 @@ export function pointInPolygon(p: Vec2, poly: Polyline): boolean {
   return inside;
 }
 
+/** A point well inside the polygon, even where its centroid falls outside. Null when it has no area. */
+export function interiorPoint(polygon: Polyline): Vec2 | null {
+  const heights = [...new Set(polygon.map((point) => point.y))].sort((a, b) => a - b);
+  let best: { point: Vec2; room: number } | null = null;
+  for (let level = 1; level < heights.length; level += 1) {
+    const y = (heights[level - 1] + heights[level]) / 2;
+    const crossings: number[] = [];
+    for (let index = 0; index < polygon.length; index += 1) {
+      const a = polygon[index];
+      const b = polygon[(index + 1) % polygon.length];
+      if (a.y > y !== b.y > y) crossings.push(a.x + ((b.x - a.x) * (y - a.y)) / (b.y - a.y));
+    }
+    crossings.sort((a, b) => a - b);
+    for (let index = 1; index < crossings.length; index += 2) {
+      const room = Math.min(crossings[index] - crossings[index - 1], heights[level] - heights[level - 1]);
+      if (room > 0 && (!best || room > best.room)) {
+        best = { point: { x: (crossings[index] + crossings[index - 1]) / 2, y }, room };
+      }
+    }
+  }
+  return best?.point ?? null;
+}
+
 /** Andrew monotone-chain hull, counter-clockwise and not explicitly closed. */
 export function convexHull(points: Vec2[]): Polyline {
   const sorted = points

@@ -34,6 +34,7 @@ export {
   bounds,
   boundsUnion,
   convexHull,
+  interiorPoint,
   offsetPolygon,
   offsetPolygonVariable,
   pointInPolygon,
@@ -45,6 +46,13 @@ export {
   simplifyPolyline,
 } from "./polygon";
 export type { CornerJoin } from "./polygon";
+
+export { planarRegions } from "./planarRegions";
+export type {
+  PlanarLine,
+  PlanarRegion,
+  PlanarRegionOptions,
+} from "./planarRegions";
 
 export {
   meshDiagonals,
