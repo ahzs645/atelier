@@ -348,6 +348,12 @@ export function cutAlong(
 ): CutMesh
 /** Lay a form flat (LSCM, then ARAP) and report the stretch it could not avoid. */
 export function flattenSurface(input: FlattenInput): FlattenResult
+/** Mesh a flat sheet evenly enough to be bent, with unbroken edges along each line. */
+export function meshSheet(input: {
+  outer: Polyline; holes?: Polyline[]; spacing: number; tolerance?: number
+  lines?: ReadonlyArray<readonly [Vec2, Vec2]>      // creases; they may cross
+}): { rest: Float64Array; triangles: Uint32Array; boundaryLoops: number[][]
+      lines: Array<Array<[number, number]>> }       // the mesh edges on each line
 ```
 
 A bend needs about eight rows of mesh across it for the chords of a `SurfaceMap` to
@@ -1057,6 +1063,23 @@ obstacles are pinned particles with triangles in the same arrays; the intended
 drive for a quasi-static fold is soft anchors swept along a pose
 (`XpbdSettleOptions.onStep`), with contact answered per iteration
 (`colliderEveryIteration`).
+
+`joinSheets` bends flat sheets until their seams meet, in both directions at once
+where the seams ask for it. It is a static solve, not a simulation: as-rigid-as-possible
+stretching, plate bending, and seams pulled shut from the first step, on an L-BFGS
+descent whose metric is the factored quadratic part. Seams that shut only by
+stretching the sheet are reported, not refused, so read `seamGaps`, `stretch` and
+`crossings` against what the material allows. The result depends only on the input and
+the steps are bounded: about 0.1 s for 400 vertices, 0.4 s for 1 300. Solve coarse from
+a loose start, carry the form over with a `SurfaceMap`, then call it again with `refine`.
+
+```ts
+export function joinSheets(input: {
+  sheets: readonly JoinSheet[]      // rest xy, triangles, starting positions, creases?, outward?
+  seams: readonly JoinSeam[]        // pairs of flat points that end up on each other
+  thickness: number; refine?: boolean; maxIterations?: number
+}): JoinSheetsResult                // positions, seamGaps, stretch, mostStretched, mostGathered, crossings
+```
 
 ```ts
 export interface SolverHandle<TState> {
