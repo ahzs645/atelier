@@ -104,3 +104,38 @@ export { meshSheet } from "./sheetMesh";
 export type { SheetMesh, SheetMeshInput } from "./sheetMesh";
 export { addTo, bandwidthOrder, emptyRows, SkylineCholesky } from "./sparse";
 export type { SparseRow } from "./sparse";
+export {
+  applyHomography,
+  homographyFromQuads,
+  invertHomography,
+  isConvexQuad,
+  multiplyHomographies,
+  rectangleAspect,
+  solveDense,
+} from "./homography";
+export type { Homography } from "./homography";
+export { fitPath, pathPiecePoints } from "./fitPath";
+export type { FitPathOptions, FittedPath, PathPiece } from "./fitPath";
+export {
+  blurImage,
+  brightnessOf,
+  contourLoops,
+  separateObject,
+  separateStrokes,
+  settleOnEdge,
+  warpImage,
+} from "./raster";
+export type {
+  ContourLoop,
+  ImageSignal,
+  RgbaImage,
+  ScalarImage,
+  SeparatedImage,
+  SeparateOptions,
+} from "./raster";
+export { centreLines, thinMask } from "./centreLines";
+export type { CentreLine, CentreLines } from "./centreLines";
+export { traceOutlines, traceStrokes } from "./tracePicture";
+export type { TracedPath, TracedPicture, TraceOptions } from "./tracePicture";
+export { snapQuad } from "./snapQuad";
+export type { SnappedQuad } from "./snapQuad";
