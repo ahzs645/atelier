@@ -77,7 +77,7 @@ export type {
 export { buildWarp } from "./thinPlateSpline";
 export type { MatchPair } from "./thinPlateSpline";
 
-export { SurfaceMap } from "./surfaceMap";
+export { principalStretches, SurfaceMap } from "./surfaceMap";
 export type {
   DrapedLine,
   SurfaceAddress,
@@ -92,3 +92,7 @@ export { cutAlong, flattenSurface } from "./flatten";
 export type { CutMesh, FlattenInput, FlattenResult } from "./flatten";
 export { BendCurve, bentSheet, meshBentSheet } from "./sheetBend";
 export type { BendSpan, BentPoint, BentSheetMesh, SheetBend } from "./sheetBend";
+export { meshSheet } from "./sheetMesh";
+export type { SheetMesh, SheetMeshInput } from "./sheetMesh";
+export { addTo, bandwidthOrder, emptyRows, SkylineCholesky } from "./sparse";
+export type { SparseRow } from "./sparse";
