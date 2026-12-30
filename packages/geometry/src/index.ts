@@ -50,6 +50,13 @@ export {
 } from "./polygon";
 export type { CornerJoin } from "./polygon";
 
+export { MeasuredPath, outlinesCross, selfCrossing, turnBetween } from "./measuredPath";
+export type { CurveSpan, PathCrossing, PathCurve } from "./measuredPath";
+export { joinCurveAt, smoothJoin, swingForGain, swingPath, swingPoint } from "./swingPath";
+export type { IsSwung, JoinCurve, PathJoin, Swing, SwingProblem, SwungPathPart } from "./swingPath";
+export { dartInto } from "./dart";
+export type { Dart, DartOptions } from "./dart";
+
 export { planarRegions } from "./planarRegions";
 export type {
   PlanarLine,
