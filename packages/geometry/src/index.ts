@@ -29,6 +29,9 @@ export type { CubicSegment } from "./curves";
 export { arcToPolyline, threePointArc } from "./arcs";
 export type { Arc } from "./arcs";
 
+export { circlesTouchingThree, circlesTouchingTwo, commonTangents, isTangentCircle } from "./tangents";
+export type { TangentCircle, TangentLine, TangentSegment, TangentTarget, TouchingCircle } from "./tangents";
+
 export {
   applyCornerJoins,
   bounds,
