@@ -124,9 +124,11 @@ export class MeasuredPath {
     return a.s + ((b.s - a.s) * (t - a.t)) / (b.t - a.t);
   }
 
-  /** The curves between two distances; `to` may run past the end of a closed path. */
-  spans(from: number, to: number): CurveSpan[] {
+  /** The curves between two distances, at most once round. On a closed path they may lie on any lap. */
+  spans(begin: number, finish: number): CurveSpan[] {
     const spans: CurveSpan[] = [];
+    const from = this.closed ? this.wrap(begin) : begin;
+    const to = from + finish - begin;
     const laps = this.closed ? [0, this.length] : [0];
     for (const lap of laps) {
       this.curves.forEach((_, curve) => {

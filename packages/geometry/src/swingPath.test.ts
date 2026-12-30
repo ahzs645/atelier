@@ -36,6 +36,9 @@ describe("measured path", () => {
     expect(box.at(-10)).toEqual({ x: 0, y: 10 });
     expect(box.corners).toEqual([0, 200, 300, 500]);
     expect(box.spans(550, 700)).toEqual([{ curve: 3, from: 0.5, to: 1 }, { curve: 0, from: 0, to: 0.5 }]);
+    // On whichever lap they are given.
+    expect(box.spans(-50, 100)).toEqual(box.spans(550, 700));
+    expect(box.spans(1150, 1300)).toEqual(box.spans(550, 700));
     expect(box.inward(50)).toEqual({ x: -0, y: 1 });
     expect(box.roomBeforeCorner(50, true)).toBe(50);
     expect(box.nearest({ x: 60, y: -3 })).toMatchObject({ s: 60, distance: 3 });
