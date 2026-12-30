@@ -61,6 +61,14 @@ describe("meshSheet", () => {
     expect(lines[0][lines[0].length - 1][1]).toBe(lines[1][0][0]);
   });
 
+  it("takes a line end worked out a hair off a corner for that corner", () => {
+    // Either side of where a millionth rounds up, so they once made two vertices and a needle between.
+    const corner = { x: 60.0000004999, y: 0 };
+    const outer = [{ x: 0, y: 0 }, corner, { x: 100, y: 0 }, { x: 100, y: 60 }, { x: 0, y: 60 }];
+    const mesh = meshSheet({ outer, spacing: 5, lines: [[{ x: 60.0000005001, y: 1e-9 }, { x: 40, y: 60 }]] });
+    expect(Math.min(...triangleAreas(mesh))).toBeGreaterThan(0.1);
+  });
+
   it("puts a vertex where lines cross", () => {
     const { rest, lines } = meshSheet({
       outer: rectangle, spacing: 6, lines: [[rectangle[0], rectangle[2]], [rectangle[1], rectangle[3]]],

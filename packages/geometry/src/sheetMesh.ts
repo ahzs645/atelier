@@ -41,13 +41,17 @@ export function meshSheet(input: SheetMeshInput): SheetMesh {
   const points: Vec2[] = [];
   const indexByKey = new Map<string, number>();
   const add = (point: Vec2): number => {
-    const key = `${Math.round(point.x * 1e6)},${Math.round(point.y * 1e6)}`;
-    let index = indexByKey.get(key);
-    if (index === undefined) {
-      index = points.length;
-      indexByKey.set(key, index);
-      points.push({ x: point.x, y: point.y });
+    const [column, row] = [Math.round(point.x * 1e6), Math.round(point.y * 1e6)];
+    // One point worked out two ways may round to either side, and must not become two.
+    for (const dx of [0, -1, 1]) {
+      for (const dy of [0, -1, 1]) {
+        const found = indexByKey.get(`${column + dx},${row + dy}`);
+        if (found !== undefined) return found;
+      }
     }
+    const index = points.length;
+    indexByKey.set(`${column},${row}`, index);
+    points.push({ x: point.x, y: point.y });
     return index;
   };
   const between = (a: Vec2, b: Vec2, t: number): Vec2 => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
