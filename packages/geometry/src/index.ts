@@ -78,6 +78,9 @@ export {
 } from "./topology";
 export type { EdgeTopology } from "./topology";
 
+export { matchRigid } from "./rigidMatch";
+export type { RigidMatch } from "./rigidMatch";
+
 export { nest } from "./nest";
 export type { NestOptions, NestPlacement } from "./nest";
 export { nestSearch } from "./nestSearch";
