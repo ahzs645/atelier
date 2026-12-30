@@ -57,6 +57,16 @@ export type {
   SurfaceProvenance,
   SurfaceSeam,
 } from "./surface";
+export { joinSheets } from "./sheetJoin";
+export type {
+  JoinPoint,
+  JoinSeam,
+  JoinSheet,
+  JoinSheetsInput,
+  JoinSheetsResult,
+  SheetStretch,
+} from "./sheetJoin";
+export { countSheetCrossings } from "./sheetCrossings";
 export { createNedoReferenceJob, readNedoReferenceResult } from "./nedoReference";
 export type { NedoReferenceJob, NedoReferenceResult, NedoReferenceStep } from "./nedoReference";
 export {

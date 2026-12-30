@@ -1,3 +1,4 @@
+import { addTo, bandwidthOrder, emptyRows, SkylineCholesky } from "./sparse";
 import { principalStretches } from "./surfaceMap";
 
 export interface FlattenInput {
@@ -29,8 +30,6 @@ export interface CutMesh {
   /** The input vertex behind each output vertex. The two sides of a cut share it. */
   original: Uint32Array;
 }
-
-type SparseRow = Map<number, number>;
 
 const CONVERGED = 1e-10;
 
@@ -72,7 +71,7 @@ export function flattenSurface(input: FlattenInput): FlattenResult {
   }
   // Holds the sheet still; its position on the plane is otherwise free.
   addTo(laplacian, 0, 0, 1e-6 * (laplacian[0].get(0) ?? 1));
-  const system = new SkylineCholesky(laplacian);
+  const system = factor(laplacian);
 
   let steps = 0;
   let previous = Infinity;
@@ -318,7 +317,7 @@ function conformalStart(input: {
     rows[index(unknown)].set(index(unknown), 1);
     right[index(unknown)] = value;
   }
-  new SkylineCholesky(rows).solveInPlace(right);
+  factor(rows).solveInPlace(right);
   return Float64Array.from({ length: vertexCount * 2 }, (_, unknown) => right[index(unknown)]);
 }
 
@@ -377,81 +376,10 @@ function edgeKey(vertexCount: number) {
   return (a: number, b: number) => Math.min(a, b) * vertexCount + Math.max(a, b);
 }
 
-function emptyRows(count: number): SparseRow[] {
-  return Array.from({ length: count }, () => new Map<number, number>());
-}
-
-function addTo(rows: SparseRow[], row: number, column: number, value: number): void {
-  rows[row].set(column, (rows[row].get(column) ?? 0) + value);
-}
-
-/** Reverse Cuthill-McKee: new number per vertex, keeping neighbours close. */
-function bandwidthOrder(neighbours: Array<Set<number>>): Int32Array {
-  const walk = (start: number): number[] => {
-    const seen = new Set([start]);
-    for (const vertex of seen) {
-      const next = [...neighbours[vertex]].filter((neighbour) => !seen.has(neighbour));
-      next.sort((a, b) => neighbours[a].size - neighbours[b].size);
-      for (const neighbour of next) seen.add(neighbour);
-    }
-    return [...seen];
-  };
-  // The far end of a walk is a good place to start one.
-  let sequence = walk(0);
-  for (let i = 0; i < 3; i += 1) sequence = walk(sequence[sequence.length - 1]);
-  const order = new Int32Array(neighbours.length);
-  sequence.reverse().forEach((vertex, index) => { order[vertex] = index; });
-  return order;
-}
-
-/** L Lᵀ of a symmetric positive definite matrix, each row stored from its first entry. */
-class SkylineCholesky {
-  private readonly first: Int32Array;
-  private readonly start: Float64Array;
-  private readonly values: Float64Array;
-
-  constructor(rows: SparseRow[]) {
-    const count = rows.length;
-    this.first = new Int32Array(count);
-    this.start = new Float64Array(count + 1);
-    rows.forEach((row, i) => {
-      let first = i;
-      for (const column of row.keys()) first = Math.min(first, column);
-      this.first[i] = first;
-      this.start[i + 1] = this.start[i] + i - first + 1;
-    });
-    const values = new Float64Array(this.start[count]);
-    this.values = values;
-    for (let i = 0; i < count; i += 1) {
-      const rowI = this.start[i] - this.first[i];
-      for (const [column, value] of rows[i]) if (column <= i) values[rowI + column] = value;
-      for (let j = this.first[i]; j < i; j += 1) {
-        const rowJ = this.start[j] - this.first[j];
-        let sum = values[rowI + j];
-        for (let k = Math.max(this.first[i], this.first[j]); k < j; k += 1) {
-          sum -= values[rowI + k] * values[rowJ + k];
-        }
-        values[rowI + j] = sum / values[rowJ + j];
-      }
-      let diagonal = values[rowI + i];
-      for (let k = this.first[i]; k < i; k += 1) diagonal -= values[rowI + k] ** 2;
-      if (!(diagonal > 0)) throw new Error("flattenSurface: the mesh is too degenerate to solve");
-      values[rowI + i] = Math.sqrt(diagonal);
-    }
-  }
-
-  solveInPlace(x: Float64Array): void {
-    const { first, start, values } = this;
-    for (let i = 0; i < x.length; i += 1) {
-      const row = start[i] - first[i];
-      let sum = x[i];
-      for (let k = first[i]; k < i; k += 1) sum -= values[row + k] * x[k];
-      x[i] = sum / values[row + i];
-    }
-    for (let i = x.length - 1; i >= 0; i -= 1) {
-      const row = start[i] - first[i];
-      x[i] /= values[row + i];
-      for (let k = first[i]; k < i; k += 1) x[k] -= values[row + k] * x[i];
-    }
+function factor(rows: ReturnType<typeof emptyRows>): SkylineCholesky {
+  try {
+    return new SkylineCholesky(rows);
+  } catch {
+    throw new Error("flattenSurface: the mesh is too degenerate to solve");
   }
 }
