@@ -34,8 +34,14 @@ export interface NedoReferenceResult {
   readonly steps: readonly NedoReferenceStep[];
 }
 
-export const NEDO_REFERENCE_COMMIT = "d8584335350e9171096d852378e55f47f60b82b8";
-export const NEDO_REFERENCE_CHECKPOINT = "2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f";
+export const NEDO_REFERENCE_COMMIT = "b857e4536ba1306a8d610349a8e7eb1da46634e9";
+/** SHA-256 of the released checkpoints whose weights ship with the browser solver. */
+export const NEDO_CHECKPOINTS = {
+  "2026-12-05": "2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f",
+  "2026-12-08": "5df65e05d5b5f9247aa3b35abc78bd22505d395375afcaa14f8263476f85762a",
+} as const;
+/** The default checkpoint. */
+export const NEDO_REFERENCE_CHECKPOINT = NEDO_CHECKPOINTS["2026-12-05"];
 
 /** Serialize with JSON.stringify and pass the exact downloaded bytes to the runner. */
 export function createNedoReferenceJob(
@@ -78,7 +84,7 @@ export async function readNedoReferenceResult(
   if (result?.format !== "atelier.nedo-reference-result" || result.version !== 1 ||
       (result.backend !== "nedo-cuda" && result.backend !== "nedo-cpu-probe") ||
       result.upstreamCommit !== NEDO_REFERENCE_COMMIT ||
-      result.checkpointSha256 !== NEDO_REFERENCE_CHECKPOINT) {
+      !Object.values<string>(NEDO_CHECKPOINTS).includes(result.checkpointSha256)) {
     throw new Error("Unrecognized NeDO reference result or checkpoint.");
   }
   if (result.jobSha256 !== sha) throw new Error("The result belongs to a different NeDO job.");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Division-plane truncation adapts NeDO's Newton-derived DAT code (see ../NOTICE).
 import type { PreparedDeformableSurface, SurfaceSeam } from "@atelier/sim/surface";
+import { disjointGroups } from "./components";
 import {
   boundsFor, buildContactTree, closestBodyPoint, closestFeature, edgeCrossesTriangle, visitNearby,
 } from "./contact-geometry";
@@ -12,6 +13,8 @@ interface Pair {
   readonly ids: readonly number[];
   readonly body: boolean;
   readonly seamNeighbor: boolean;
+  /** Distance between the two features when the pair was found. */
+  readonly distanceM: number;
 }
 
 interface ContactSnapshot {
@@ -21,22 +24,15 @@ interface ContactSnapshot {
 
 const DAT_GAMMA = 0.85;
 const SEPARATION_EPS = 1e-6;
+// A dividing plane may sit at 5% of the gap, so a pair can need 1 / 0.95 of the motion.
+const PLANE_MARGIN = 0.94;
+const roundingEps = (extent: number) => Math.max(SEPARATION_EPS, 4 * 1.1920929e-7 * Math.max(1, extent));
 
 function exclusions(count: number, edges: readonly Edge[], seams: readonly SurfaceSeam[], rings: number) {
-  const parents = Array.from({ length: count }, (_, i) => i);
-  const group = (id: number): number => {
-    let root = id;
-    while (parents[root] !== root) root = parents[root];
-    while (parents[id] !== root) {
-      const next = parents[id];
-      parents[id] = root;
-      id = next;
-    }
-    return root;
-  };
+  const { find: group, join } = disjointGroups(count);
   const zeroSeams = seams.filter(seam => seam.active && seam.restGapM === 0);
   for (const { a, b } of zeroSeams) {
-    if (a.vertices.length === 1 && b.vertices.length === 1) parents[group(a.vertices[0])] = group(b.vertices[0]);
+    if (a.vertices.length === 1 && b.vertices.length === 1) join(a.vertices[0], b.vertices[0]);
   }
   const edgeKey = (a: number, b: number) => a < b ? `${a},${b}` : `${b},${a}`;
   const virtual = new Map<string, Set<number>>();
@@ -127,7 +123,7 @@ export function prepareBrowserContact(
       if (!Number.isFinite(distance)) throw new Error("Non-finite NeDO contact distance.");
       if (distance > cutoff2) return;
       if (pairs.length >= maxPairs) throw new Error(`NeDO contact capacity exceeded (${maxPairs} pairs).`);
-      pairs.push({ ids, kind, body, seamNeighbor });
+      pairs.push({ ids, kind, body, seamNeighbor, distanceM: Math.sqrt(distance) });
     };
     for (let vertex = 0; vertex < count; vertex++) {
       const bounds = boundsFor(geometry, [vertex]);
@@ -185,13 +181,28 @@ export function prepareBrowserContact(
     return planes.length ? planes.reduce((min, hit) => Math.min(min, hit.clearance), Infinity) : null;
   }
 
+  /** Two features can each have moved this far since the snapshot, so a pair can be nearer by twice as much. */
+  function maxDrift(snapshot: ContactSnapshot, positions: Float32Array): number {
+    let squared = 0;
+    for (let id = 0; id < count; id++) {
+      squared = Math.max(squared, norm2(sub(read(positions, id), read(snapshot.positions, id))));
+    }
+    return Math.sqrt(squared);
+  }
+
   function project(snapshot: ContactSnapshot, current: Float32Array, proposal: Float32Array) {
     if (!proposal.every(Number.isFinite)) throw new Error("NeDO produced a non-finite proposal.");
     const geometry = combined(current);
     const delta = new Float64Array(geometry.length);
     for (let i = 0; i < current.length; i++) delta[i] = proposal[i] - current[i];
     const fractions = new Float64Array(count).fill(1);
+    let step2 = 0, extent = 0;
+    for (let id = 0; id < count; id++) step2 = Math.max(step2, norm2(read(delta, id)));
+    for (const value of geometry) extent = Math.max(extent, Math.abs(value));
+    // Farther pairs cannot meet during this move.
+    const reach = 2 * maxDrift(snapshot, current) + (2 * Math.sqrt(step2) + 24 * roundingEps(extent)) / PLANE_MARGIN;
     for (const pair of snapshot.pairs) {
+      if (pair.distanceM > reach) continue;
       const motions = pair.ids.map(id => read(delta, id));
       if (motions.every(value => norm2(value) === 0)) continue;
       truncatePair(geometry, pair, motions, fractions);
@@ -231,10 +242,11 @@ export function prepareBrowserContact(
       energyJ.body_friction += contact.work;
       addTo(potential.gradientN, id, contact.gradient);
     }
+    const reach = 2 * maxDrift(snapshot, positions) + Math.max(collision.selfRadiusM, maxThickness);
     for (const pair of snapshot.pairs) {
       // Let the stitch close without self repulsion while keeping divider planes
       // between the actual panel triangles.
-      if (pair.body || pair.seamNeighbor) continue;
+      if (pair.body || pair.seamNeighbor || pair.distanceM > reach) continue;
       const feature = closestFeature(positions, pair.ids, pair.kind);
       const gap = length(feature.separation);
       const thickness = surface.localThicknessM;
@@ -253,13 +265,15 @@ export function prepareBrowserContact(
     return { energyJ, gradientN: potential.gradientN };
   }
 
-  return { detect, checkInitial, project, bodyPlanes, minBodyClearance, evaluate };
+  // Dividing planes at a sewn seam stand still in space and hold the sewn vertices there.
+  const dividesSeams = seamFilter !== meshFilter && !referenceSeamExclusions;
+  return { motionBudgetM: motionBudget, dividesSeams, detect, checkInitial, project, bodyPlanes, minBodyClearance, evaluate };
 }
 
 function truncatePair(geometry: Float64Array, pair: Pair, motion: Vec3[], fractions: Float64Array): void {
   const points = pair.ids.map(id => read(geometry, id));
   const split = pair.kind === "vt" ? 1 : 2;
-  const eps = Math.max(SEPARATION_EPS, 4 * 1.1920929e-7 * Math.max(1, ...points.flat().map(Math.abs)));
+  const eps = roundingEps(Math.max(...points.flat().map(Math.abs)));
   // An axis separating the full swept bounds is a certificate for the whole
   // proposal. Reserve feature queries and divider planes for the near pairs.
   for (let axis = 0; axis < 3; axis++) {

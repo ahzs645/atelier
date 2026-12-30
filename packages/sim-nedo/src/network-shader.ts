@@ -6,17 +6,20 @@ export const networkShader = /* wgsl */ `
 ${networkWeightOffsets}
 const W = 96u;
 const TINY = 1.1754943508222875e-38;
-struct Parameters { count: u32, free_coordinates: u32, pins: u32, padding: u32 };
+struct Parameters { count: u32, components: u32, pins: u32, padding: u32 };
 @group(0) @binding(0) var<uniform> parameters: Parameters;
 @group(0) @binding(1) var<storage, read> weights: array<f32>;
-// CSR row pointers followed by adjacency and the pin mask.
+// CSR row pointers followed by adjacency and the pin mask, then for each component
+// a pointer into the member list, that list, the component of every vertex, and the
+// number of free coordinates in each component.
 @group(0) @binding(2) var<storage, read> graph: array<u32>;
-// xyz gradient, xyz previous gradient, xyz accepted update, three log scales.
+// xyz gradient, xyz previous gradient, xyz accepted update, three log scales per component.
 @group(0) @binding(3) var<storage, read> observations: array<f32>;
 // Encoder outputs (then final normalized outputs) followed by norm1 outputs.
 @group(0) @binding(4) var<storage, read_write> hidden: array<f32>;
+// Gradient RMS of each component.
 @group(0) @binding(5) var<storage, read_write> measures: array<f32>;
-// xyz update, followed by three log scales.
+// xyz update, followed by three log scales per component.
 @group(0) @binding(6) var<storage, read_write> result: array<f32>;
 
 var<workgroup> channels: array<f32, 96>;
@@ -26,6 +29,22 @@ var<workgroup> shared_scale: f32;
 
 fn pinned(vertex: u32) -> bool {
   return graph[parameters.pins + vertex] != 0u;
+}
+
+fn member_pointer(component: u32) -> u32 {
+  return graph[parameters.pins + parameters.count + component];
+}
+
+fn member(index: u32) -> u32 {
+  return graph[parameters.pins + parameters.count + parameters.components + 1u + index];
+}
+
+fn component_of(vertex: u32) -> u32 {
+  return graph[parameters.pins + 2u * parameters.count + parameters.components + 1u + vertex];
+}
+
+fn free_coordinates(component: u32) -> u32 {
+  return graph[parameters.pins + 3u * parameters.count + parameters.components + 1u + component];
 }
 
 fn silu(x: f32) -> f32 {
@@ -72,12 +91,15 @@ fn layer_norm(lane: u32, weight_start: u32, bias_start: u32) -> f32 {
   return (channels[lane] - shared_mean) * shared_scale * weights[weight_start + lane] + weights[bias_start + lane];
 }
 
+// One workgroup per component.
 @compute @workgroup_size(96)
-fn gradient_rms(@builtin(local_invocation_index) lane: u32) {
-  let width = parameters.count * 3u;
+fn gradient_rms(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let start = member_pointer(group.x) * 3u;
+  let stop = member_pointer(group.x + 1u) * 3u;
   var peak = 0.0;
-  for (var i = lane; i < width; i += W) {
-    if (!pinned(i / 3u)) { peak = max(peak, abs(observations[i])); }
+  for (var k = start + lane; k < stop; k += W) {
+    let vertex = member(k / 3u);
+    if (!pinned(vertex)) { peak = max(peak, abs(observations[vertex * 3u + k % 3u])); }
   }
   channels[lane] = peak;
   workgroupBarrier();
@@ -88,9 +110,10 @@ fn gradient_rms(@builtin(local_invocation_index) lane: u32) {
   workgroupBarrier();
   let denominator = select(1.0, shared_scale, shared_scale > 0.0);
   var squares = 0.0;
-  for (var i = lane; i < width; i += W) {
-    if (!pinned(i / 3u)) {
-      let normalized = observations[i] / denominator;
+  for (var k = start + lane; k < stop; k += W) {
+    let vertex = member(k / 3u);
+    if (!pinned(vertex)) {
+      let normalized = observations[vertex * 3u + k % 3u] / denominator;
       squares += normalized * normalized;
     }
   }
@@ -98,22 +121,23 @@ fn gradient_rms(@builtin(local_invocation_index) lane: u32) {
   workgroupBarrier();
   if (lane == 0u) {
     for (var i = 1u; i < W; i += 1u) { squares += channels[i]; }
-    let mean_square = squares / f32(max(1u, parameters.free_coordinates));
-    measures[0] = max(TINY, shared_scale * sqrt(max(TINY, mean_square)));
+    let mean_square = squares / f32(max(1u, free_coordinates(group.x)));
+    measures[group.x] = max(TINY, shared_scale * sqrt(max(TINY, mean_square)));
   }
 }
 
 @compute @workgroup_size(96)
 fn encode(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let vertex = group.x;
+  let component = component_of(vertex);
   let stride = parameters.count * 3u;
   var feature = array<f32, 9>();
   if (!pinned(vertex)) {
     for (var c = 0u; c < 3u; c += 1u) {
       let i = vertex * 3u + c;
-      feature[c] = clip(observations[i] / measures[0]);
-      feature[c + 3u] = clip(observations[i + stride] / measures[0]);
-      let scale = max(TINY, exp(observations[stride * 3u + c]));
+      feature[c] = clip(observations[i] / measures[component]);
+      feature[c + 3u] = clip(observations[i + stride] / measures[component]);
+      let scale = max(TINY, exp(observations[(stride + component) * 3u + c]));
       feature[c + 6u] = clip(observations[i + stride * 2u] / scale);
     }
   }
@@ -176,13 +200,16 @@ fn graph_block(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_in
   }
 }
 
+// One workgroup per component.
 @compute @workgroup_size(96)
-fn step_scale(@builtin(local_invocation_index) lane: u32) {
+fn step_scale(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let start = member_pointer(group.x);
+  let stop = member_pointer(group.x + 1u);
   var pooled = 0.0;
-  for (var v = 0u; v < parameters.count; v += 1u) {
-    pooled += hidden[v * W + lane];
+  for (var m = start; m < stop; m += 1u) {
+    pooled += hidden[member(m) * W + lane];
   }
-  channels[lane] = pooled / f32(parameters.count);
+  channels[lane] = pooled / f32(stop - start);
   workgroupBarrier();
   let activation = silu(dense(lane, SCALE_IN_W, SCALE_IN_B));
   workgroupBarrier();
@@ -191,13 +218,13 @@ fn step_scale(@builtin(local_invocation_index) lane: u32) {
   if (lane < 3u) {
     let index = parameters.count * 3u;
     let controller = 2.0 * tanh(dense(lane, SCALE_OUT_W, SCALE_OUT_B) * 0.5) - 1.0;
-    let log_scale = max(observations[index * 3u + lane] + controller, -20.0);
-    result[index + lane] = log_scale;
+    let log_scale = max(observations[(index + group.x) * 3u + lane] + controller, -20.0);
+    result[index + group.x * 3u + lane] = log_scale;
     expanded[lane] = exp(log_scale);
   }
   workgroupBarrier();
-  for (var i = lane; i < parameters.count * 3u; i += W) {
-    result[i] *= expanded[i % 3u];
+  for (var k = start * 3u + lane; k < stop * 3u; k += W) {
+    result[member(k / 3u) * 3u + k % 3u] *= expanded[k % 3u];
   }
 }
 `;

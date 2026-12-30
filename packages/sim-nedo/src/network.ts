@@ -5,6 +5,7 @@ import { networkShader } from "./network-shader";
 export interface NedoOptimizerHistory {
   readonly lastGradient: Float32Array;
   readonly lastUpdate: Float32Array;
+  /** Three axis values for each component that keeps its own step scale. */
   readonly logScale: Float32Array;
 }
 
@@ -14,17 +15,21 @@ export interface NedoProposal {
   readonly maskedGradient: Float32Array;
 }
 
-export function initialNedoHistory(vertexCount: number): NedoOptimizerHistory {
+export function initialNedoHistory(vertexCount: number, components = 1): NedoOptimizerHistory {
   return {
     lastGradient: new Float32Array(vertexCount * 3),
     lastUpdate: new Float32Array(vertexCount * 3),
-    logScale: new Float32Array(3).fill(Math.log(1e-4)),
+    logScale: new Float32Array(3 * components).fill(Math.log(1e-4)),
   };
 }
 
-/** Carry forward the displacement that contact and controls actually accepted. */
+/**
+ * Carry forward the displacement that contact and controls actually accepted.
+ * `maxLogScale` keeps the remembered step scale within what contact can ever accept.
+ * Without it a blocked surface keeps asking for larger steps.
+ */
 export function acceptNedoProposal(
-  proposal: NedoProposal, before: Float32Array, accepted: Float32Array,
+  proposal: NedoProposal, before: Float32Array, accepted: Float32Array, maxLogScale = Infinity,
 ): NedoOptimizerHistory {
   if (before.length !== accepted.length || before.length !== proposal.update.length) {
     throw new Error("NeDO history requires matching coordinate arrays.");
@@ -32,7 +37,7 @@ export function acceptNedoProposal(
   return {
     lastGradient: proposal.maskedGradient.slice(),
     lastUpdate: Float32Array.from(accepted, (value, index) => value - before[index]),
-    logScale: proposal.logScale.slice(),
+    logScale: proposal.logScale.map(value => Math.min(value, maxLogScale)),
   };
 }
 
@@ -41,8 +46,16 @@ export interface NedoOptimizer {
   dispose(): void;
 }
 
-export async function loadNedoWeights(signal?: AbortSignal): Promise<Float32Array<ArrayBuffer>> {
-  const response = await fetch(new URL("../weights/nedo-fp32.bin", import.meta.url), { signal });
+/** Release dates of the packed checkpoints. */
+export type NedoCheckpoint = "2026-12-05" | "2026-12-08";
+
+export async function loadNedoWeights(
+  signal?: AbortSignal, checkpoint: NedoCheckpoint = "2026-12-05",
+): Promise<Float32Array<ArrayBuffer>> {
+  // Bundlers find these files only when each URL is written out.
+  const url = checkpoint === "2026-12-08" ? new URL("../weights/nedo-2026-12-08-fp32.bin", import.meta.url) :
+    new URL("../weights/nedo-fp32.bin", import.meta.url);
+  const response = await fetch(url, { signal });
   if (!response.ok) throw new Error(`NeDO weights could not be loaded (HTTP ${response.status}).`);
   const weights = new Float32Array(await response.arrayBuffer());
   validateWeights(weights);
@@ -55,7 +68,7 @@ function validateWeights(weights: Float32Array): void {
   }
 }
 
-function graphFor(triangles: ArrayLike<number>, pinMask: ArrayLike<number>): Uint32Array {
+function graphFor(triangles: ArrayLike<number>, pinMask: ArrayLike<number>, components: ArrayLike<number>, componentCount: number) {
   const count = pinMask.length;
   if (triangles.length < 3 || triangles.length % 3 !== 0) throw new Error("NeDO needs triangle faces.");
   const valid = (i: number) => Number.isInteger(i) && i >= 0 && i < count;
@@ -83,29 +96,47 @@ function graphFor(triangles: ArrayLike<number>, pinMask: ArrayLike<number>): Uin
     neighbors += row.length;
     pointers.push(neighbors);
   }
-  const packed = new Uint32Array(pointers.length + neighbors + count);
-  packed.set(pointers);
-  for (const [i, row] of rows.entries()) packed.set(row, pointers.length + pointers[i]);
-  packed.set(Array.from(pinMask), pointers.length + neighbors);
-  return packed;
+  const members = Array.from({ length: componentCount }, () => [] as number[]);
+  for (let i = 0; i < count; i++) members[components[i]].push(i);
+  const memberPointers = [0];
+  for (const ids of members) memberPointers.push(memberPointers.at(-1)! + ids.length);
+  const sections = [pointers, ...rows, Array.from(pinMask), memberPointers, ...members, Array.from(components),
+    members.map(ids => 3 * ids.filter(id => !pinMask[id]).length)];
+  const packed = new Uint32Array(sections.reduce((sum, section) => sum + section.length, 0));
+  let at = 0;
+  for (const section of sections) {
+    packed.set(section, at);
+    at += section.length;
+  }
+  return { packed, pins: pointers.length + neighbors };
 }
 
+/**
+ * `components` labels every vertex, counting from zero, with the part of the mesh
+ * whose gradient size and step scale it shares. By default the whole mesh shares one.
+ */
 export async function createNedoOptimizer(
   device: GPUDevice,
   weights: Float32Array,
   triangles: ArrayLike<number>,
   pinMask: ArrayLike<number>,
+  components: ArrayLike<number> = new Uint32Array(pinMask.length),
 ): Promise<NedoOptimizer> {
   validateWeights(weights);
   const count = pinMask.length;
   const pins = Uint8Array.from(pinMask);
   if (count < 3 || Array.from(pinMask).some(pin => pin !== 0 && pin !== 1)) throw new Error("Invalid NeDO pin mask.");
   if (count > device.limits.maxComputeWorkgroupsPerDimension) throw new Error("NeDO mesh exceeds the WebGPU dispatch limit.");
-  const packedGraph = graphFor(triangles, pins);
+  const labels = new Set(Array.from(components));
+  if (components.length !== count || ![...labels].every(label => Number.isInteger(label) && label >= 0 && label < labels.size)) {
+    throw new Error("NeDO component labels must cover every vertex and count from zero.");
+  }
+  const componentCount = labels.size;
+  const { packed: packedGraph, pins: pinOffset } = graphFor(triangles, pins, components, componentCount);
   const coordinates = count * 3;
-  const input = new Float32Array(coordinates * 3 + 3);
+  const input = new Float32Array(coordinates * 3 + 3 * componentCount);
   const hiddenBytes = count * 96 * 2 * Float32Array.BYTES_PER_ELEMENT;
-  const resultBytes = (coordinates + 3) * Float32Array.BYTES_PER_ELEMENT;
+  const resultBytes = (coordinates + 3 * componentCount) * Float32Array.BYTES_PER_ELEMENT;
   if (Math.max(weights.byteLength, packedGraph.byteLength, input.byteLength, hiddenBytes, resultBytes) >
       Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize)) {
     throw new Error("NeDO mesh exceeds the WebGPU storage buffer limit.");
@@ -134,13 +165,13 @@ export async function createNedoOptimizer(
     return buffer;
   };
   try {
-    const info = Uint32Array.of(count, 3 * (count - pins.reduce((sum, pin) => sum + pin, 0)), packedGraph.length - count, 0);
+    const info = Uint32Array.of(count, componentCount, pinOffset, 0);
     const config = createBuffer(GPUBufferUsage.UNIFORM, info.byteLength, info);
     const weightBuffer = createBuffer(GPUBufferUsage.STORAGE, weights.byteLength, weights);
     const graphBuffer = createBuffer(GPUBufferUsage.STORAGE, packedGraph.byteLength, packedGraph);
     const inputBuffer = createBuffer(GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, input.byteLength);
     const hidden = createBuffer(GPUBufferUsage.STORAGE, hiddenBytes);
-    const measures = createBuffer(GPUBufferUsage.STORAGE, 4);
+    const measures = createBuffer(GPUBufferUsage.STORAGE, componentCount * Float32Array.BYTES_PER_ELEMENT);
     const outputBuffer = createBuffer(GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, resultBytes);
     const readback = createBuffer(GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ, resultBytes);
     const group = device.createBindGroup({
@@ -155,7 +186,7 @@ export async function createNedoOptimizer(
         if (disposed || busy) throw new Error("The NeDO optimizer is disposed or busy.");
         if ([gradient, history.lastGradient, history.lastUpdate].some(values =>
           values.length !== coordinates || !values.every(Number.isFinite)) ||
-          history.logScale.length !== 3 || !history.logScale.every(Number.isFinite)) {
+          history.logScale.length !== 3 * componentCount || !history.logScale.every(Number.isFinite)) {
           throw new Error("Invalid NeDO gradient or optimizer history.");
         }
         busy = true;
@@ -170,7 +201,7 @@ export async function createNedoOptimizer(
           pass.setBindGroup(0, group);
           for (const [index, pipeline] of pipelines.entries()) {
             pass.setPipeline(pipeline);
-            pass.dispatchWorkgroups(index === 0 || index === 3 ? 1 : count);
+            pass.dispatchWorkgroups(index === 0 || index === 3 ? componentCount : count);
           }
           pass.end();
           encoder.copyBufferToBuffer(outputBuffer, 0, readback, 0, resultBytes);

@@ -2,10 +2,11 @@
 import type { SolverContext, SolverHandle } from "@atelier/sim";
 import { createNedoReferenceJob, type NedoReferenceJob } from "@atelier/sim/nedo-reference";
 import { requestDevice, webgpuUnavailableReason } from "@atelier/sim";
+import { surfaceComponents } from "./components";
 import { prepareBrowserContact } from "./contact";
-import { acceptNedoProposal, createNedoOptimizer, initialNedoHistory, loadNedoWeights } from "./network";
+import { acceptNedoProposal, createNedoOptimizer, initialNedoHistory, loadNedoWeights, type NedoCheckpoint } from "./network";
 import { prepareSurfacePotential } from "./physical";
-import { length, read, scale, sub, type Vec3 } from "./vector";
+import { clamp, length, read, scale, sub, type Vec3 } from "./vector";
 
 export interface NedoBrowserState {
   readonly backend: "nedo-webgpu-prototype";
@@ -19,14 +20,40 @@ export interface NedoBrowserState {
   readonly candidatePairs: { readonly vertexTriangle: number; readonly edgeEdge: number };
 }
 
+/**
+ * Where the optimizer starts a step. `inertial` keeps the current velocity.
+ * `gravity` also adds one step of free fall. `adaptive` adds only as much of that
+ * fall as the vertex picked up over the last step, so supported parts start still.
+ */
+export type NedoInitialization = "inertial" | "adaptive" | "gravity";
+
 export interface NedoBrowserOptions extends SolverContext {
   readonly maxContactPairs?: number;
+  /** Defaults to `adaptive`. Without gravity all three start alike. */
+  readonly initialization?: NedoInitialization;
+  /**
+   * `global`, the default, shares one step scale across the surface. `component` gives
+   * each separate mesh a scale of its own, so pieces cannot slow each other down. Seams
+   * do not join meshes here: stiff panels gain from that and light sewn cloth loses.
+   */
+  readonly scaleScope?: "global" | "component";
+  /** Released weights to load. `weights` takes precedence. */
+  readonly checkpoint?: NedoCheckpoint;
   readonly weights?: Float32Array;
   /** Reproduce the release's welded-seam exclusions for numerical parity measurements. */
   readonly referenceSeamExclusions?: boolean;
-  /** A seed, predictor and every projected optimizer iterate for one physical step. */
+  /**
+   * The seed, then every projected predictor position and optimizer iterate up to the
+   * one the step ends on. The last entry is the published position.
+   */
   readonly verifyStep?: (boundaries: readonly Float32Array[], frame: number) => void | Promise<void>;
 }
+
+/** How often contact may refresh its pairs while a step moves to its starting point. */
+const PREDICTOR_PROJECTIONS = 8;
+
+const totalEnergy = (energyJ: Readonly<Record<string, number>>): number =>
+  Object.values(energyJ).reduce((sum, energy) => sum + energy, 0);
 
 /**
  * FP32 WebGPU network with CPU stock energy and contact kernels.
@@ -47,11 +74,18 @@ export async function createNedoBrowserSolver(
   contact.checkInitial(initial);
   const initialSnapshot = contact.detect(initial);
   const activeSeams = surface.seams.filter(seam => seam.active);
+  const { initialization = "adaptive", scaleScope = "global" } = options;
+  const gravityStepM = gravity * dt * dt;
+  const maxLogScale = Math.log(contact.motionBudgetM);
+  const components = scaleScope === "global" ? new Uint32Array(surface.pinMask.length) :
+    surfaceComponents(surface.pinMask.length, surface.triangles);
+  const componentCount = components.reduce((max, label) => Math.max(max, label), 0) + 1;
 
   let controller = new AbortController();
   let busy = false, disposed = false, version = 0, remainder = 0;
   let velocity = initialVelocity.slice();
-  let history = initialNedoHistory(surface.pinMask.length);
+  let previousVelocity = initialVelocity.slice();
+  let history = initialNedoHistory(surface.pinMask.length, componentCount);
   let snapshot = initialSnapshot;
   const diagnostics = (positionsM: Float32Array, frame: number, stats: ReturnType<typeof contact.evaluate>, pairs: typeof snapshot.pairs): NedoBrowserState => {
     let squares = 0, freeCoordinates = 0;
@@ -72,7 +106,7 @@ export async function createNedoBrowserSolver(
       };
       maxGap = Math.max(maxGap, Math.abs(length(sub(point(seam.a), point(seam.b))) - seam.restGapM));
     }
-    const energyJ = { ...stats.energyJ, total: Object.values(stats.energyJ).reduce((sum, energy) => sum + energy, 0) };
+    const energyJ = { ...stats.energyJ, total: totalEnergy(stats.energyJ) };
     const freeVertexGradientRmsN = Math.sqrt(squares / Math.max(1, freeCoordinates));
     if (!Number.isFinite(freeVertexGradientRmsN) || !Object.values(energyJ).every(Number.isFinite)) {
       throw new Error("The NeDO step produced non-finite diagnostics.");
@@ -95,7 +129,7 @@ export async function createNedoBrowserSolver(
   const device = options.device ?? await requestDevice();
   if (!device) throw new Error(webgpuUnavailableReason() ?? "WebGPU is unavailable.");
   const optimizer = await createNedoOptimizer(device,
-    options.weights ?? await loadNedoWeights(options.signal), surface.triangles, surface.pinMask);
+    options.weights ?? await loadNedoWeights(options.signal, options.checkpoint), surface.triangles, surface.pinMask, components);
   if (options.signal?.aborted) {
     optimizer.dispose();
     options.signal.throwIfAborted();
@@ -115,7 +149,8 @@ export async function createNedoBrowserSolver(
       if (!Number.isSafeInteger(substeps)) throw new Error("Too many physical steps in one advance.");
       const generation = version;
       busy = true;
-      let acceptedState = published, acceptedVelocity = velocity, acceptedHistory = history, acceptedSnapshot = snapshot;
+      let acceptedState = published, acceptedVelocity = velocity, olderVelocity = previousVelocity;
+      let acceptedHistory = history, acceptedSnapshot = snapshot;
       try {
         const damping = Math.exp(-dampingPerS * dt);
         for (let step = 0; step < substeps; step++) {
@@ -123,23 +158,47 @@ export async function createNedoBrowserSolver(
           const previous = acceptedState.positionsM;
           const inertial = Float32Array.from(previous, (x, i) => surface.pinMask[Math.floor(i / 3)] ?
             initial[i] : x + dt * damping * acceptedVelocity[i]);
-          let seed = contact.project(acceptedSnapshot, previous, inertial);
-          const trace = options.verifyStep ? [previous.slice(), seed.positions.slice()] : undefined;
+          const target = initialization === "inertial" || gravityStepM === 0 ? inertial : Float32Array.from(inertial, (x, i) => {
+            if (i % 3 !== 1 || surface.pinMask[Math.floor(i / 3)]) return x;
+            const fall = (olderVelocity[i] - acceptedVelocity[i]) * dt;
+            return x - (initialization === "gravity" ? gravityStepM : clamp(fall, 0, gravityStepM));
+          });
+          const trace = options.verifyStep ? [previous.slice()] : undefined;
+          let seed = { positions: previous, snapshot: acceptedSnapshot };
+          for (let attempt = 0; attempt < PREDICTOR_PROJECTIONS; attempt++) {
+            const contacts = seed.snapshot;
+            seed = contact.project(contacts, seed.positions, target);
+            trace?.push(seed.positions.slice());
+            // The same snapshot means that no vertex ran out of motion budget.
+            if (seed.snapshot === contacts) break;
+          }
           const planes = contact.bodyPlanes(previous);
+          // The optimizer has no line search and can leave a point it cannot improve on,
+          // such as a surface at rest. Remember the lowest potential the step has seen.
+          const start = evaluate(previous, inertial, previous, acceptedSnapshot, planes);
+          const startPotentialJ = totalEnergy(start.energyJ);
+          let lowest = { seed: { positions: previous, snapshot: acceptedSnapshot }, stats: start, samples: 0 };
+          const point = (stats: typeof start) => ({ seed, stats, samples: trace?.length ?? 0 });
           for (let iteration = 0; iteration < iterations; iteration++) {
             const old = seed.positions;
             const stats = evaluate(old, inertial, previous, seed.snapshot, planes);
+            if (totalEnergy(stats.energyJ) < totalEnergy(lowest.stats.energyJ)) lowest = point(stats);
             const update = await optimizer.predict(Float32Array.from(stats.gradientN), acceptedHistory, signal);
             const proposed = Float32Array.from(old, (x, i) => surface.pinMask[Math.floor(i / 3)] ? initial[i] : x + update.update[i]);
             seed = contact.project(seed.snapshot, old, proposed);
-            acceptedHistory = acceptNedoProposal(update, old, seed.positions);
+            acceptedHistory = acceptNedoProposal(update, old, seed.positions, maxLogScale);
             trace?.push(seed.positions.slice());
           }
+          let end = point(evaluate(seed.positions, inertial, previous, seed.snapshot, planes));
+          // Planes that hold sewn vertices in space can block all progress. Ending on the
+          // lowest potential would freeze such a surface, so it keeps the last iterate.
+          if (!contact.dividesSeams && totalEnergy(end.stats.energyJ) > startPotentialJ) end = lowest;
+          seed = end.seed;
           const frame = acceptedState.frame + 1;
-          if (trace) await options.verifyStep!(trace, frame);
-          const stats = evaluate(seed.positions, inertial, previous, seed.snapshot, planes);
-          acceptedState = diagnostics(seed.positions, frame, stats, seed.snapshot.pairs);
+          if (trace) await options.verifyStep!(end.samples ? trace.slice(0, end.samples) : [previous.slice(), previous.slice()], frame);
+          acceptedState = diagnostics(seed.positions, frame, end.stats, seed.snapshot.pairs);
           acceptedSnapshot = seed.snapshot;
+          olderVelocity = acceptedVelocity;
           acceptedVelocity = Float32Array.from(seed.positions, (x, i) => (x - previous[i]) / dt);
         }
         signal.throwIfAborted();
@@ -147,6 +206,7 @@ export async function createNedoBrowserSolver(
           remainder = Math.max(0, elapsed - substeps * dt);
           published = acceptedState;
           velocity = acceptedVelocity;
+          previousVelocity = olderVelocity;
           history = acceptedHistory;
           snapshot = acceptedSnapshot;
         }
@@ -170,7 +230,8 @@ export async function createNedoBrowserSolver(
       version++;
       remainder = 0;
       velocity = initialVelocity.slice();
-      history = initialNedoHistory(surface.pinMask.length);
+      previousVelocity = initialVelocity.slice();
+      history = initialNedoHistory(surface.pinMask.length, componentCount);
       snapshot = initialSnapshot;
       published = initialState;
     },

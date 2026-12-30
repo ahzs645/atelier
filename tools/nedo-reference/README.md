@@ -33,6 +33,36 @@ open colliders use their oriented faces. Tests use a 1/300 s physical timestep
 and 30 optimizer iterations per step. Trace export is intended for small scenes.
 It records every optimizer iterate and can be large.
 
+## What follows upstream and what does not
+
+`packages/sim-nedo` follows upstream `b857e45` (the pin in `run.py`).
+
+- **Weights.** `2026-12-05` is the default, as in the upstream README. Pass
+  `checkpoint: "2026-12-08"` for the other packed set. It settled stiff folding
+  strips closer in our trials, but it moved a sewn pair less far than a converged
+  solve does. It can also leave a hard impact unsolved. With 100 iterations, the
+  upstream solver itself threw the collider patch off the body. `2026-12-28` is not
+  shipped. It moved the sewn pairs less far than `2026-12-05`, and its folding
+  results varied: closer on one stiff strip, much further off on two others.
+- **Step scale.** The remembered log scale is capped at the contact motion budget.
+- **Start of a step.** `initialization` is `adaptive` by default. A vertex starts
+  lower by the fall it gained over the last step, and never by more than one step
+  of gravity. The start is projected up to eight times with fresh contacts.
+- **Scale for each mesh.** `scaleScope` is `global` by default, as upstream.
+  `component` gives each mesh its own step scale. Seams do not join meshes. This
+  cut the residual on a three-piece wallet by a third to a half, and it made light
+  sewn cloth fall less far.
+- **End of a step (not upstream).** Upstream always keeps the last iterate. The port
+  goes back to the lowest potential it saw when the last iterate is worse than not
+  moving at all. That keeps a stiff strip at rest exactly still. It is off for jobs
+  whose seams start closed, where it would freeze the surface (see below).
+
+Known limit: when a seam has no rest gap, the dividing planes beside it stand
+still in space and hold the sewn vertices. A sewn pair under gravity then does not
+converge: gaps of up to about 1 mm remained after 40 steps, and it fell less far
+than it should. This was already so before the update. `referenceSeamExclusions: true` avoids this, but gives up
+the planes next to the seam.
+
 ## Optional Python/CUDA benchmark
 
 For an offline comparison, use the upstream CUDA environment and the pinned
@@ -40,7 +70,7 @@ checkout below.
 
 ```sh
 git clone https://github.com/zhojyu/nedo.git /path/to/nedo
-git -C /path/to/nedo checkout --detach d8584335350e9171096d852378e55f47f60b82b8
+git -C /path/to/nedo checkout --detach b857e4536ba1306a8d610349a8e7eb1da46634e9
 python -B tools/nedo-reference/run.py garment.nedo-job.json garment.nedo-result.json \
   --upstream /path/to/nedo --trace
 ```
@@ -51,6 +81,8 @@ capacity and fixed pins. It preserves the exported vertex order. Import uses a
 SHA-256 match against the exact job bytes. Leave the exported JSON formatting
 intact. The report includes per-step energy, free-vertex gradient RMS, seam gap,
 candidate pair counts and sampled body clearance.
+
+Add `--checkpoint 2026-12-08` to run the other packed weights.
 
 Run with `--check` to check the job and stock capabilities without CUDA.
 On a host without CUDA, `--cpu-probe` uses Warp CPU launches and the Triton
@@ -74,7 +106,10 @@ WebGPU browser. The check compares the published checkpoint's PyTorch FP32
 updates and log scales, then compares a hanging patch, sewn pair and static
 collider against 30-step CPU probe trajectories with the released seam exclusions.
 Application trials retain divider planes near sewn seams for independent geometry
-checking. The parity tolerances are
+checking. Both packed
+checkpoints are checked. The `2026-12-08` collider reference uses 256 iterations:
+with 30 iterations, moving the start by 0.0001 mm moves the upstream result by up to
+2.1 mm, so that run cannot serve as a reference. The parity tolerances are
 0.5 mm maximum coordinate error and 0.05 mm maximum seam-gap error on these
 small fixtures.
 
@@ -116,6 +151,7 @@ on these, and Web Sim does not offer them.
    gap and least body clearance.
 8. Stopping when contact capacity is exceeded; it grows its buffers and reports it.
 
-Web Sim has what the port lacks: the log-scale cap, the adaptive start of a
-step, moving bodies, and energies and contact on the GPU. It fits as a second
-solver for quick previews, checked against this one, not as a replacement.
+Web Sim has what the port lacks: moving bodies, and energies and contact on the
+GPU. The port has since gained the log-scale cap and the adaptive start of a step.
+Web Sim fits as a second solver for quick previews, checked against this one, not
+as a replacement.

@@ -11,9 +11,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-COMMIT = "d8584335350e9171096d852378e55f47f60b82b8"
-CHECKPOINT = "2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f"
-CHECKPOINT_PATH = "checkpoints/2026-12-05.pt"
+COMMIT = "b857e4536ba1306a8d610349a8e7eb1da46634e9"
+# Kept in step with NEDO_CHECKPOINTS in packages/sim/src/nedoReference.ts.
+CHECKPOINTS = {
+    "2026-12-05": "2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f",
+    "2026-12-08": "5df65e05d5b5f9247aa3b35abc78bd22505d395375afcaa14f8263476f85762a",
+}
+DEFAULT_CHECKPOINT = "2026-12-05"
 SCENE_FORMAT = "atelier.deformable-surface"
 
 
@@ -114,20 +118,21 @@ def read_job(data):
     return job
 
 
-def pinned_checkout(upstream):
+def pinned_checkout(upstream, name=DEFAULT_CHECKPOINT):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(upstream), *args], text=True).strip()
 
+    path = f"checkpoints/{name}.pt"
     require(git("rev-parse", "HEAD") == COMMIT, f"Expected upstream NeDO revision {COMMIT}")
-    require(not git("status", "--porcelain", "--", "nedo", "config.yaml", CHECKPOINT_PATH),
+    require(not git("status", "--porcelain", "--", "nedo", "config.yaml", path),
             "Use an unmodified NeDO checkout")
-    checkpoint = upstream / CHECKPOINT_PATH
-    require(hashlib.sha256(checkpoint.read_bytes()).hexdigest() == CHECKPOINT, "NeDO checkpoint hash differs")
+    checkpoint = upstream / path
+    require(hashlib.sha256(checkpoint.read_bytes()).hexdigest() == CHECKPOINTS[name], "NeDO checkpoint hash differs")
     return checkpoint
 
 
-def solve(job, upstream, trace, *, cpu_probe=False):
-    checkpoint = pinned_checkout(upstream)
+def solve(job, upstream, trace, *, checkpoint_name=DEFAULT_CHECKPOINT, cpu_probe=False):
+    checkpoint = pinned_checkout(upstream, checkpoint_name)
     if cpu_probe:
         os.environ["TRITON_INTERPRET"] = "1"
     try:
@@ -193,8 +198,6 @@ def solve(job, upstream, trace, *, cpu_probe=False):
     body = tensor(geometry["positionsM"] if geometry else []).reshape(-1, 3)
     body_faces = tensor(geometry["triangles"] if geometry else [], torch.long).reshape(-1, 3)
     solver = EagerReferenceSolver(model, network, body_faces, config=config, prescribe_pins=True)
-    if cpu_probe:
-        solver.energy.contact_launch_size = max(1, solver.energy.contact_launch_size)
     if rows:
         solver.energy = StitchEnergy(solver.energy, stitch_ids, stitch_ratios, stiffness,
                                      tensor([], torch.long), 0)
@@ -253,8 +256,9 @@ def solve(job, upstream, trace, *, cpu_probe=False):
     return {
         "format": "atelier.nedo-reference-result", "version": 1,
         "backend": "nedo-cpu-probe" if cpu_probe else "nedo-cuda",
-        "upstreamCommit": COMMIT, "checkpointSha256": CHECKPOINT, "trace": trace,
+        "upstreamCommit": COMMIT, "checkpointSha256": CHECKPOINTS[checkpoint_name], "trace": trace,
         "configuration": {"network": "pytorch-float32", "dat": True, "cudaGraph": False,
+                          "initialization": config.initialization, "scaleScope": config.scale_scope,
                           "timestepS": job["timestepS"], "iterations": config.iterations,
                           "automaticPairCapacity": True, "activeSeams": active_seams},
         "steps": steps,
@@ -266,6 +270,7 @@ def main():
     parser.add_argument("job", type=Path)
     parser.add_argument("result", type=Path, nargs="?")
     parser.add_argument("--upstream", type=Path)
+    parser.add_argument("--checkpoint", choices=CHECKPOINTS, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--check", action="store_true", help="Validate the file and stock solver capabilities on any host")
     parser.add_argument("--trace", action="store_true", help="Record the predictor and every accepted optimizer iterate")
     parser.add_argument("--cpu-probe", action="store_true", help="Interpret pinned kernels on a CPU for small development fixtures")
@@ -275,7 +280,7 @@ def main():
         job = read_job(data)
         if args.check:
             if args.upstream:
-                pinned_checkout(args.upstream.resolve())
+                pinned_checkout(args.upstream.resolve(), args.checkpoint)
             surface = job["surface"]
             print(f"{len(surface['positionsM']) // 3} vertices, {len(surface['triangles']) // 3} faces, "
                   f"{len(stitch_parameters(surface)[0])} active stitches, {sum(surface['vertexMassKg']):.9g} kg")
@@ -284,7 +289,8 @@ def main():
             parser.error("a CUDA run requires RESULT and --upstream")
         if args.result.exists():
             raise ValueError(f"Output already exists: {args.result}")
-        result = solve(job, args.upstream.resolve(), args.trace, cpu_probe=args.cpu_probe)
+        result = solve(job, args.upstream.resolve(), args.trace,
+                       checkpoint_name=args.checkpoint, cpu_probe=args.cpu_probe)
         result["jobSha256"] = hashlib.sha256(data).hexdigest()
         args.result.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", dir=args.result.parent, delete=False) as output:

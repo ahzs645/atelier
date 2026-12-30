@@ -1,0 +1,132 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createNedoReferenceJob } from "@atelier/sim/nedo-reference";
+import { nedoReferenceContact, nedoReferenceMaterial, prepareDeformableSurface } from "@atelier/sim/surface";
+import { createNedoBrowserSolver, type NedoBrowserOptions } from "./browser-solver";
+import { surfaceComponents } from "./components";
+import type * as networkModule from "./network";
+import { acceptNedoProposal, initialNedoHistory, type NedoOptimizerHistory } from "./network";
+
+// Stands in for the WebGPU network with a proposal that each test chooses.
+const stub = vi.hoisted(() => ({
+  propose: (() => 0) as (gradient: Float32Array) => number,
+  histories: [] as unknown[],
+  components: [] as number[],
+}));
+vi.mock("./network", async original => ({
+  ...await original<typeof networkModule>(),
+  createNedoOptimizer: async (_device: unknown, _weights: unknown, _triangles: unknown, _pins: unknown, components: Uint32Array) => {
+    stub.components = Array.from(components);
+    return {
+      predict: async (gradient: Float32Array, history: NedoOptimizerHistory) => {
+        stub.histories.push(history);
+        return {
+          update: gradient.map(value => value * stub.propose(gradient)),
+          logScale: history.logScale.map(value => value + 1), maskedGradient: gradient.slice(),
+        };
+      },
+      dispose() {},
+    };
+  },
+}));
+
+const quad = [0, 0, 0, .12, 0, 0, .12, .12, 0, 0, .12, 0];
+const faces = [0, 1, 2, 0, 2, 3];
+const lift = (z: number) => quad.map((value, index) => value + (index % 3 === 2 ? z : 0));
+function pairJob(gravityMPerS2: number, pinMask = new Array<number>(8).fill(0)) {
+  return createNedoReferenceJob(prepareDeformableSurface({
+    positionsM: [...quad, ...lift(.03)], restPositionsM: [...quad, ...quad],
+    triangles: [...faces, ...faces.map(vertex => vertex + 4)], pinMask,
+    materials: [nedoReferenceMaterial("test")], seams: [], collision: nedoReferenceContact(),
+    provenance: { application: "test", documentRevision: "pair",
+      pieces: [{ id: "a", start: 0, count: 4 }, { id: "b", start: 4, count: 4 }] },
+  }), { gravityMPerS2, iterations: 4 });
+}
+
+const solverFor = (job: ReturnType<typeof pairJob>, options: NedoBrowserOptions = {}) => createNedoBrowserSolver(job, {
+  device: { lost: new Promise(() => {}) } as unknown as GPUDevice, weights: new Float32Array(), ...options,
+});
+
+beforeEach(() => {
+  stub.propose = () => 0;
+  stub.histories = [];
+});
+
+describe("NeDO physical step", () => {
+  it("does not move a surface at rest when every proposal raises the potential", async () => {
+    const job = pairJob(0);
+    const traces: (readonly Float32Array[])[] = [];
+    const solver = await solverFor(job, { verifyStep: trace => { traces.push(trace); } });
+    const start = solver.read();
+    // Rounding leaves tiny gradients at rest. Blow them up into millimetre moves.
+    stub.propose = gradient => 1e-3 / Math.max(1e-30, ...gradient.map(Math.abs));
+    for (let i = 0; i < 5; i++) await solver.step(job.timestepS);
+    expect(stub.histories).toHaveLength(20);
+    expect(solver.read()).toEqual(start);
+    for (const trace of traces) {
+      expect(trace.length).toBeGreaterThan(1);
+      expect(trace.at(-1)).toEqual(start);
+    }
+  });
+
+  it("starts from the fall that a vertex made over the last step", async () => {
+    const pins = [0, 0, 1, 1, 0, 0, 0, 0];
+    const job = pairJob(9.81, pins);
+    const fall = 9.81 * job.timestepS ** 2;
+    const lightest = Math.min(...job.surface.vertexMassKg);
+    // Follow the weight of the free piece for part of a step of free fall per iteration.
+    stub.propose = () => -.1 * job.timestepS ** 2 / lightest;
+    const run = async (initialization: NedoBrowserOptions["initialization"]) => {
+      const steps: { height: number; start: number }[] = [];
+      const solver = await solverFor(job, { initialization, verifyStep: ([before, start]) => {
+        steps.push({ height: before[13], start: before[13] - start[13] });
+        expect([start[6], start[7]]).toEqual([before[6], before[7]]);
+      } });
+      await solver.step(2 * job.timestepS);
+      const [first, second] = steps;
+      return { first: first.start, second: second.start, fell: first.height - second.height };
+    };
+    const inertial = await run("inertial"), gravity = await run("gravity"), adaptive = await run(undefined);
+    expect(inertial.first).toBe(0);
+    expect(gravity.first).toBeCloseTo(fall, 7);
+    expect(gravity.second).toBeCloseTo(gravity.fell + fall, 7);
+    // Nothing is known about the fall before the first step.
+    expect(adaptive.first).toBe(0);
+    expect(adaptive.fell).toBeGreaterThan(fall / 10);
+    expect(adaptive.second).toBeCloseTo(adaptive.fell + Math.min(adaptive.fell, fall), 7);
+    expect(inertial.second).toBeCloseTo(inertial.fell, 7);
+  });
+
+  it("caps the remembered step scale at the contact motion budget", async () => {
+    const job = pairJob(0);
+    const solver = await solverFor(job);
+    for (let i = 0; i < 3; i++) await solver.step(job.timestepS);
+    const { logScale } = stub.histories.at(-1) as NedoOptimizerHistory;
+    // Half of 85% of the 20 mm query radius.
+    expect(Math.exp(logScale[0])).toBeCloseTo(.0085, 6);
+  });
+
+  it("gives loose pieces their own step scale on request", async () => {
+    const job = pairJob(0);
+    await solverFor(job);
+    expect(stub.components).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    await solverFor(job, { scaleScope: "component" });
+    expect(stub.components).toEqual([0, 0, 0, 0, 1, 1, 1, 1]);
+  });
+});
+
+describe("optimizer history and components", () => {
+  it("labels separate meshes in vertex order", () => {
+    expect(Array.from(surfaceComponents(7, [3, 0, 2, 6, 1, 4]))).toEqual([0, 1, 0, 0, 1, 2, 1]);
+  });
+
+  it("keeps the accepted displacement and leaves the scale alone without a cap", () => {
+    const history = initialNedoHistory(1, 2);
+    expect(history.logScale).toHaveLength(6);
+    const proposal = { update: new Float32Array(3).fill(2), logScale: Float32Array.of(-9, -1, 3), maskedGradient: new Float32Array(3) };
+    const before = new Float32Array(3), accepted = Float32Array.of(1, 0, 0);
+    expect(Array.from(acceptNedoProposal(proposal, before, accepted).logScale)).toEqual([-9, -1, 3]);
+    const capped = acceptNedoProposal(proposal, before, accepted, -2);
+    expect(Array.from(capped.logScale)).toEqual([-9, -2, -2]);
+    expect(Array.from(capped.lastUpdate)).toEqual([1, 0, 0]);
+  });
+});
