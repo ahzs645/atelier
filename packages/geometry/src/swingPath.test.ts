@@ -36,6 +36,9 @@ describe("measured path", () => {
     expect(box.at(-10)).toEqual({ x: 0, y: 10 });
     expect(box.corners).toEqual([0, 200, 300, 500]);
     expect(box.spans(550, 700)).toEqual([{ curve: 3, from: 0.5, to: 1 }, { curve: 0, from: 0, to: 0.5 }]);
+    // On whichever lap they are given.
+    expect(box.spans(-50, 100)).toEqual(box.spans(550, 700));
+    expect(box.spans(1150, 1300)).toEqual(box.spans(550, 700));
     expect(box.inward(50)).toEqual({ x: -0, y: 1 });
     expect(box.roomBeforeCorner(50, true)).toBe(50);
     expect(box.nearest({ x: 60, y: -3 })).toMatchObject({ s: 60, distance: 3 });
@@ -150,9 +153,15 @@ describe("dart", () => {
   });
   it("rounds the tip inside the sides, or drills it", () => {
     const round = dartInto(box, { ...options, tip: "round" })!;
-    // The centre of the bend is one radius from both sides.
-    const depth = 40 - 1.5 / (6 / Math.hypot(6, 40));
-    expect(round.tip!.mid.y).toBeCloseTo(depth + 1.5, 9);
+    expect(round.tip!.mid).toEqual({ x: 100, y: 40 });
+    // The sides run into the bend without a corner: square to its radius where they touch it.
+    for (const [from, to] of [round.legs[0], [round.legs[1][1], round.legs[1][0]]]) {
+      expect(Math.hypot(to.x - 100, to.y - 38.5)).toBeCloseTo(1.5, 9);
+      expect((to.x - from.x) * (to.x - 100) + (to.y - from.y) * (to.y - 38.5)).toBeCloseTo(0, 9);
+      expect(Math.sign(from.x - 100)).toBe(Math.sign(to.x - 100));
+    }
+    const [[first, second]] = round.legs;
+    expect(first.x + ((second.x - first.x) * round.apex.y) / second.y).toBeCloseTo(100, 9);
     const drilled = dartInto(box, { ...options, tip: "drilled" })!;
     for (const point of [drilled.tip!.start, drilled.tip!.mid, drilled.tip!.end]) {
       expect(Math.hypot(point.x - 100, point.y - 40)).toBeCloseTo(1.5, 9);

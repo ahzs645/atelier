@@ -7,7 +7,7 @@ export interface DartOptions {
   at: number;
   /** Length of edge the dart takes out. */
   width: number;
-  /** From the edge to where the two sides would meet in a point. */
+  /** From the edge to the bottom of a point or a bend, or to the middle of a drilled hole. */
   depth: number;
   /** `point` as cut; `round` a small bend between the sides; `drilled` a hole the sides run into. */
   tip: "point" | "round" | "drilled";
@@ -23,7 +23,7 @@ export interface Dart {
   legs: [[Vec2, Vec2], [Vec2, Vec2]];
   /** Joins the two sides at the bottom; null for a point. */
   tip: { start: Vec2; mid: Vec2; end: Vec2 } | null;
-  /** Where the two sides would meet. */
+  /** Where the two sides would meet. Past the bottom of a bend. */
   apex: Vec2;
 }
 
@@ -41,16 +41,28 @@ export function dartInto(path: MeasuredPath, { at, width, depth, tip, tipRadius 
   const down = { x: -across.y * sign, y: across.x * sign };
   const edge = path.at(at);
   const drop = depth + (edge.x - middle.x) * down.x + (edge.y - middle.y) * down.y;
-  const apex = { x: middle.x + down.x * drop, y: middle.y + down.y * drop };
-  const side = Math.hypot(mouth / 2, drop);
-  const [sin, cos] = [mouth / 2 / side, drop / side];
-  if (tip === "point" || tipRadius <= 0) return { from, to, legs: [[a, apex], [apex, b]], tip: null, apex };
-  // Along each side from the apex: to where a bend touches it, or to the rim of the hole.
-  const short = tip === "round" ? (tipRadius * cos) / sin : tipRadius;
-  if (short > side * 0.9) return null;
-  const on = (end: Vec2): Vec2 => ({ x: apex.x + ((end.x - apex.x) * short) / side, y: apex.y + ((end.y - apex.y) * short) / side });
-  const lowest = tip === "round" ? tipRadius / sin - tipRadius : -tipRadius;
-  const mid = { x: apex.x - down.x * lowest, y: apex.y - down.y * lowest };
-  const [start, end] = [on(a), on(b)];
-  return { from, to, legs: [[a, start], [end, b]], tip: { start, mid, end }, apex };
+  const point = (over: number, under: number): Vec2 =>
+    ({ x: middle.x + across.x * over + down.x * under, y: middle.y + across.y * over + down.y * under });
+  const half = mouth / 2;
+  if (tip === "point" || tipRadius <= 0) {
+    const apex = point(0, drop);
+    return { from, to, legs: [[a, apex], [apex, b]], tip: null, apex };
+  }
+  if (tip === "drilled") {
+    // The sides run at the middle of the hole and stop at its rim.
+    const side = Math.hypot(half, drop);
+    if (tipRadius > side * 0.9) return null;
+    const [over, under] = [(half * tipRadius) / side, drop * (1 - tipRadius / side)];
+    const [start, end] = [point(-over, under), point(over, under)];
+    return { from, to, legs: [[a, start], [end, b]], tip: { start, mid: point(0, drop + tipRadius), end }, apex: point(0, drop) };
+  }
+  // The sides touch a circle standing on the bottom, so it is as deep as asked however narrow.
+  const centre = drop - tipRadius;
+  if (half <= tipRadius || centre <= 0) return null;
+  const reach = Math.hypot(half, centre);
+  const touch = Math.sqrt(reach * reach - tipRadius * tipRadius);
+  const inward = (half * touch - centre * tipRadius) / (reach * reach);
+  const under = (centre * touch + half * tipRadius) / (reach * reach);
+  const [start, end] = [point(-half + inward * touch, under * touch), point(half - inward * touch, under * touch)];
+  return { from, to, legs: [[a, start], [end, b]], tip: { start, mid: point(0, drop), end }, apex: point(0, (half * under) / inward) };
 }
