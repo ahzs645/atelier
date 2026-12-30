@@ -128,6 +128,19 @@ describe("swinging one side of a cut", () => {
   });
 });
 
+describe("a cut that slants", () => {
+  it("never lengthens a side it was asked to shorten", () => {
+    const pivot = { x: 0, y: 5 };
+    const after = (_: Vec2, s: number): boolean => s < 100 || s > 595;
+    const found = swingForGain(box, 100, [100, 595], after, pivot, -20);
+    if ("angle" in found) {
+      const parts = swingPath(box, [100, 595], after, { pivot, angle: found.angle });
+      const join = "parts" in parts && parts.parts.find((part) => part.kind === "join" && part.at === 100);
+      expect(join && join.kind === "join" && join.join.gain).toBeCloseTo(-20, 6);
+    } else expect(["slant", "room"]).toContain(found.problem);
+  });
+});
+
 describe("dart", () => {
   const options = { at: 100, width: 12, depth: 40, tipRadius: 1.5 };
   it("has two equal sides that meet at the depth asked", () => {

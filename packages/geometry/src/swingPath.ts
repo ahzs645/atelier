@@ -29,8 +29,12 @@ export type SwungPathPart =
   /** `at` is where the cut was, as a distance along the path. */
   | { kind: "join"; join: PathJoin; at: number };
 
-/** `corner`: two sides meeting at a corner cannot close. `room`: too close to a corner to close this far. */
-export type SwingProblem = "corner" | "room";
+/**
+ * `corner`: two sides meeting at a corner cannot close. `room`: too close to a corner to
+ * close this far. `slant`: the cut runs so much along the path that no turn changes its
+ * length that far.
+ */
+export type SwingProblem = "corner" | "room" | "slant";
 
 /** Whether a place on a path moves, told by where it is and how far along the path. */
 export type IsSwung = (point: Vec2, s: number) => boolean;
@@ -41,7 +45,9 @@ export interface Swing {
   angle: number;
 }
 
-const SAME_POINT = 1e-6;
+const SAME_POINT = 1e-4;
+/** What is left of a curve below this is not worth keeping. */
+const SLIVER = 1e-3;
 /** Closer to a corner than this is at the corner. */
 const AT_CORNER = 0.02;
 /** A step to the side is spread over this many times its height at each end. */
@@ -192,6 +198,7 @@ export function swingPath(
     const before = index > 0 ? joins[index - 1] : cyclic ? joins[joins.length - 1] : null;
     const after = joins[index] ?? null;
     for (const span of path.spans(from + (before?.trimAfter ?? 0), to - (after?.trimBefore ?? 0))) {
+      if (path.distanceAt(span.curve, span.to) - path.distanceAt(span.curve, span.from) < SLIVER) continue;
       parts.push({ kind: "kept", ...span, swung });
     }
     if (after) parts.push({ kind: "join", join: after, at: path.wrap(to) });
@@ -220,6 +227,7 @@ export function swingForGain(
   };
   if (gain === 0 || reach < 1e-6) return { angle: 0 };
   const sign = Math.sign(gain) * (isSwung(path.at(cut + 1e-3), path.wrap(cut + 1e-3)) ? 1 : -1) * openingTurn(path, cut, pivot);
+  const reached = (got: number) => got * Math.sign(gain) >= Math.abs(gain);
   // Both ends of the search stay where the join can be made.
   let low = 0;
   let high = 0;
@@ -227,16 +235,18 @@ export function swingForGain(
     const got = measure(sign * Math.min(size, 3.1));
     if (typeof got === "string") return { problem: got };
     high = Math.min(size, 3.1);
-    if (Math.abs(got) >= Math.abs(gain) || high >= 3.1) break;
+    if (reached(got)) break;
+    if (high >= 3.1) return { problem: "slant" };
     low = high;
   }
   for (let step = 0; step < 60 && high - low > 1e-13; step += 1) {
     const middle = (low + high) / 2;
     const got = measure(sign * middle);
-    if (typeof got === "string" || Math.abs(got) >= Math.abs(gain)) high = middle;
+    if (typeof got === "string" || reached(got)) high = middle;
     else low = middle;
   }
-  return { angle: sign * high };
+  const last = measure(sign * high);
+  return typeof last === "string" ? { problem: last } : { angle: sign * high };
 }
 
 /** 1 when turning the part after the cut by a positive angle opens it, else -1. */
