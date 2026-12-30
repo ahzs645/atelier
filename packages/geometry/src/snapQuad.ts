@@ -16,6 +16,8 @@ interface Side {
 const SAMPLES = 90;
 /** How far to either side of the edge its two sides are read, in half pixels. */
 const NEAR = 10;
+/** How much light each stored brightness stands for. */
+const LIGHT = Float32Array.from({ length: 256 }, (_v, i) => (i / 255) ** 2.2);
 
 /**
  * Move four corners picked by eye onto the sheet they were meant for: along each side
@@ -60,7 +62,7 @@ function snapSide(image: RgbaImage, from: Vec2, to: Vec2, reach: number): Side |
     const iy = Math.floor(sy);
     const at = (iy * width + ix) * 4;
     const below = at + width * 4;
-    const grey = (i: number): number => data[i] * 0.3 + data[i + 1] * 0.59 + data[i + 2] * 0.11;
+    const grey = (i: number): number => LIGHT[data[i]] * 0.3 + LIGHT[data[i + 1]] * 0.59 + LIGHT[data[i + 2]] * 0.11;
     return (grey(at) * (1 - sx + ix) + grey(at + 4) * (sx - ix)) * (1 - sy + iy) + (grey(below) * (1 - sx + ix) + grey(below + 4) * (sx - ix)) * (sy - iy);
   };
 
@@ -72,7 +74,7 @@ function snapSide(image: RgbaImage, from: Vec2, to: Vec2, reach: number): Side |
     const s = place(i) * length;
     for (let k = 0; k < profile.length; k += 1) {
       const off = k - half - margin;
-      profile[k] = read(from.x + along.x * s + normal.x * off, from.y + along.y * s + normal.y * off);
+      profile[k] = 255 * Math.sqrt(read(from.x + along.x * s + normal.x * off, from.y + along.y * s + normal.y * off));
     }
     for (let k = 0; k < span; k += 1) {
       const here = k + margin;
@@ -111,7 +113,7 @@ function snapSide(image: RgbaImage, from: Vec2, to: Vec2, reach: number): Side |
       const light: number[] = [];
       for (let k = -NEAR; k <= NEAR; k += 1) {
         const off = middle + k / 2;
-        light.push((Math.max(0, read(from.x + along.x * s + normal.x * off, from.y + along.y * s + normal.y * off)) / 255) ** 2.2);
+        light.push(read(from.x + along.x * s + normal.x * off, from.y + along.y * s + normal.y * off));
       }
       const one = (light[0] + light[1] + light[2]) / 3;
       const two = (light[NEAR * 2] + light[NEAR * 2 - 1] + light[NEAR * 2 - 2]) / 3;
