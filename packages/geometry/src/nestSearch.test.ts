@@ -66,6 +66,23 @@ describe("nestSearch", () => {
     }
   });
 
+  it("does not lay a piece on another of the same outline", () => {
+    const shape = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 60 }, { x: 0, y: 60 }];
+    expect(searchPolygonsOverlap(shape, shape)).toBe(true);
+    // Side by side on one edge is not on each other.
+    expect(searchPolygonsOverlap(shape, shape.map(({ x, y }) => ({ x: x + 100, y })))).toBe(false);
+    for (const strategy of ["corners", "nfp"] as const) {
+      const { placements, usedLength } = nestSearch(
+        Array.from({ length: 4 }, (_, index) => ({ id: "same", instanceId: `same-${index}`, shape })),
+        { ...options, strategy, rotations: [0, 90], binWidth: 130, spacing: 5, generations: 2 },
+      );
+      // Four of them cannot take less than their own area.
+      expect(usedLength * 130).toBeGreaterThan(4 * 6000);
+      const corners = placements.map(({ shape: placed }) => `${Math.min(...placed.map(({ x }) => x))},${Math.min(...placed.map(({ y }) => y))}`);
+      expect(new Set(corners).size).toBe(4);
+    }
+  });
+
   it("tucks a shape into a concavity with the NFP strategy", () => {
     const items = [item("L", ell), item("square", square(90))];
     const nfp = nestSearch(items, options);

@@ -75,6 +75,24 @@ function segmentsIntersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2): boolean {
   return (o1 > 0) !== (o2 > 0) && (o3 > 0) !== (o4 > 0);
 }
 
+/** A point well inside a polygon, never on its edge: halfway across it, halfway between two of its corners' heights. */
+function innerPoint(polygon: Polyline): Vec2 | null {
+  const heights = [...new Set(polygon.map(({ y }) => y))].sort((a, b) => a - b);
+  let widest = 1;
+  for (let i = 2; i < heights.length; i += 1) {
+    if (heights[i] - heights[i - 1] > heights[widest] - heights[widest - 1]) widest = i;
+  }
+  if (heights.length < 2) return null;
+  const y = (heights[widest - 1] + heights[widest]) / 2;
+  const crossings: number[] = [];
+  polygon.forEach((from, i) => {
+    const to = polygon[(i + 1) % polygon.length];
+    if (from.y > y !== to.y > y) crossings.push(from.x + ((y - from.y) / (to.y - from.y)) * (to.x - from.x));
+  });
+  crossings.sort((a, b) => a - b);
+  return crossings.length < 2 ? null : { x: (crossings[0] + crossings[1]) / 2, y };
+}
+
 /** True when polygon interiors overlap; exact edge contact is allowed. */
 export function searchPolygonsOverlap(a: Polyline, b: Polyline): boolean {
   const boxA = bounds(a);
@@ -101,7 +119,9 @@ export function searchPolygonsOverlap(a: Polyline, b: Polyline): boolean {
       }
     }
   }
-  return pointInPolygon(a[0], b) || pointInPolygon(b[0], a);
+  // Corners say nothing where the outlines run on each other, as with the same piece laid on itself.
+  const [insideA, insideB] = [innerPoint(a), innerPoint(b)];
+  return (insideA !== null && pointInPolygon(insideA, b)) || (insideB !== null && pointInPolygon(insideB, a));
 }
 
 /** Douglas-Peucker simplification for a closed polygon. */
