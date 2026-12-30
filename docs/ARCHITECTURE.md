@@ -301,7 +301,43 @@ export function orientFacesConsistently(topo: EdgeTopology, seedFace: number): v
 export interface NestPlacement { index: number; offset: Vec2; rotationDeg: number }
 export interface NestOptions { binWidth: number; binLength?: number; spacing: number; rotations: number[] }
 export function nest(shapes: Polygon[], opts: NestOptions): NestPlacement[]
+
+// --- flat sheet <-> form ----------------------------------------------------
+/**
+ * A flat sheet and one pose of it, linked both ways. Flat coordinates anchor
+ * every lookup, so it holds however far the sheet is folded; a new pose costs
+ * only setPose. Skins match what a renderer draws from the same triangles.
+ */
+export class SurfaceMap {
+  constructor(input: SurfaceMapInput)  // rest xy, triangles, positions xyz, normals?, thickness?
+  setPose(positions: ArrayLike<number>, normals?: ArrayLike<number>): void
+  locate(point: Vec2): SurfaceAddress | null          // null off the sheet
+  locateNearest(point: Vec2): SurfaceAddress | null   // continues the nearest triangle
+  frameAt(point: Vec2, options?: SurfaceSideOptions): SurfaceFrame | null
+  frame(address: SurfaceAddress, options?: SurfaceSideOptions): SurfaceFrame
+  docAt(triangle: number, bary: ArrayLike<number>): Vec2   // a ray hit back to the document
+  drape(line: Polyline, options?: SurfaceSideOptions): DrapedLine  // split at mesh edges
+  sample(field: ArrayLike<number>, point: Vec2): number | null
+  principalStretch(): Float32Array
+}
+
+/** Flat length each layer of a stack needs to go round one bend, inside first. */
+export function foldStack(
+  layers: readonly FoldStackLayer[], innerRadius: number, angle: number,
+): FoldStackArc[]                                      // { radius, arc, extra }
+
+/** Open a mesh along seams and darts; `original` pairs the two sides of a cut. */
+export function cutAlong(
+  positions: ArrayLike<number>, triangles: ArrayLike<number>,
+  paths: ReadonlyArray<readonly number[]>,
+): CutMesh
+/** Lay a form flat (LSCM, then ARAP) and report the stretch it could not avoid. */
+export function flattenSurface(input: FlattenInput): FlattenResult
 ```
+
+A bend needs about eight rows of mesh across it for the chords of a `SurfaceMap` to
+stay within 0.05 mm of the arc. `flattenSurface` takes about 0.4 s for 5 000 vertices
+and 4 s for 20 000: run large forms in a worker.
 
 **Explicitly not here:** anything that takes a `Pattern`, `Piece`, `Path`, `FoldModel`,
 or `PackagingProject`. Those resolvers stay app-side and *call into* this package.
@@ -520,6 +556,13 @@ become `CommandDef<PackagingContent>[]`. Signatures already match the reducer sh
 (`(project, args) => project`), so this is mostly mechanical — and it is what gives packager
 undo (AUDIT F2).
 
+**Derived values.** `DerivationGraph` keeps geometry computed from a document in step with
+it, beside the document rather than in it. `set(id, value)` for what is given,
+`define(id, inputs, compute)` for what follows, `get(id)` to read. Only what an edit reaches
+reruns, only when read, and a step that returns the same value as before stops the change.
+It refuses loops. It is not saved and not part of undo: undoing the document and setting its
+values again brings the derived ones back.
+
 ---
 
 ### 4.3 `@atelier/viewport`
@@ -723,7 +766,10 @@ export interface PickHit {
   elementKind: ElementKind
   object: THREE.Object3D
   point: THREE.Vector3
-  /** Document-space position of the hit (mm). */
+  /**
+   * Document-space position of the hit (mm). Exact for a folded or placed object
+   * only when it was registered with its own `docPoint`; see register().
+   */
   docPoint: Vec2
   distance: number
   faceIndex?: number
@@ -769,7 +815,15 @@ export class PickService {
   /** Marquee/box select in screen space. */
   pickRegion(a: Vec2, b: Vec2, opts?: PickOptions): PickHit[]
 
-  register(object: THREE.Object3D, id: Id, elementKind: ElementKind, kinds?: PickKind[]): void
+  /**
+   * `options.docPoint` maps a hit to the document for an object that is folded or
+   * placed. For a mesh drawn from a SurfaceMap:
+   * (hit) => map.docAt(hit.faceIndex!, hit.barycoord!.toArray())
+   */
+  register(
+    object: THREE.Object3D, id: Id, elementKind: ElementKind, kinds?: PickKind[],
+    options?: PickRegistrationOptions,
+  ): void
   unregister(object: THREE.Object3D): void
 
   onHover(fn: (hit: PickHit | null) => void): () => void

@@ -76,3 +76,17 @@ export type {
 
 export { buildWarp } from "./thinPlateSpline";
 export type { MatchPair } from "./thinPlateSpline";
+
+export { SurfaceMap } from "./surfaceMap";
+export type {
+  DrapedLine,
+  SurfaceAddress,
+  SurfaceFrame,
+  SurfaceMapInput,
+  SurfaceSideOptions,
+  Vec3,
+} from "./surfaceMap";
+export { foldStack } from "./foldStack";
+export type { FoldStackArc, FoldStackLayer } from "./foldStack";
+export { cutAlong, flattenSurface } from "./flatten";
+export type { CutMesh, FlattenInput, FlattenResult } from "./flatten";

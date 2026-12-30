@@ -11,6 +11,11 @@ export interface PickHit {
   elementKind: ElementKind;
   object: THREE.Object3D;
   point: THREE.Vector3;
+  /**
+   * The hit in document units. Read from the object's own `docPoint` when it was
+   * registered with one; otherwise the world point with its height dropped, which
+   * is only right for something lying in the document plane.
+   */
   docPoint: Vec2;
   distance: number;
   faceIndex?: number;
@@ -45,7 +50,17 @@ export interface ScreenRect {
   height: number;
 }
 
-interface Registration {
+export interface PickRegistrationOptions {
+  /**
+   * Where a hit lies in the document, for an object that is folded, draped or
+   * placed away from the document plane. For a mesh drawn from a `SurfaceMap`:
+   * `(hit) => map.docAt(hit.faceIndex!, hit.barycoord!.toArray())`. Return null for a part
+   * with no flat counterpart, such as a cut edge.
+   */
+  docPoint?: (intersection: THREE.Intersection) => Vec2 | null;
+}
+
+interface Registration extends PickRegistrationOptions {
   id: Id;
   elementKind: ElementKind;
   kinds: PickKind[];
@@ -187,9 +202,10 @@ export class PickService {
     id: Id,
     elementKind: ElementKind,
     kinds: PickKind[] = defaultKinds(object),
+    options: PickRegistrationOptions = {},
   ): void {
     const uniqueKinds = [...new Set(kinds)];
-    this.registrations.set(object, { id, elementKind, kinds: uniqueKinds });
+    this.registrations.set(object, { ...options, id, elementKind, kinds: uniqueKinds });
     object.userData.atelierId = id;
     object.userData.atelierKind = elementKind;
   }
@@ -251,7 +267,7 @@ export class PickService {
         elementKind: registration.elementKind,
         object: registeredObject,
         point: intersection.point.clone(),
-        docPoint: worldToDoc(intersection.point),
+        docPoint: registration.docPoint?.(intersection) ?? worldToDoc(intersection.point),
         distance: intersection.distance,
         intersection,
       };

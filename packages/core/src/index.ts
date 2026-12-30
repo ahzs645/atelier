@@ -7,6 +7,7 @@ export {
   type ElementKind,
   type Id,
 } from './doc';
+export { DerivationGraph } from './derivation';
 export { Selection } from './selection';
 export {
   CommandRegistry,

@@ -31,6 +31,7 @@ export {
 export {
   PickService,
   type PickHit,
+  type PickRegistrationOptions,
   type PickKind,
   type PickOptions,
   type RaycastOptions,
