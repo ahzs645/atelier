@@ -633,7 +633,16 @@ export class Viewport {
   readonly renderLeaseCount: number
   resize(): void
   captureImage(mime?: string): string
+  /** Hold the canvas at a size in pixels and draw only when asked, for films. */
+  fixFrames(width: number, height: number): FixedFrames
   dispose(): void
+}
+
+export interface FixedFrames {
+  readonly canvas: HTMLCanvasElement
+  render(): void
+  /** Give the canvas back to the pane. */
+  end(): void
 }
 
 // --- camera -----------------------------------------------------------------

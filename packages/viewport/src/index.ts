@@ -54,4 +54,4 @@ export {
   updateSurfaceMaterial,
   type SurfaceSpec,
 } from './materials';
-export { Viewport, type ViewportOptions } from './viewport';
+export { Viewport, type FixedFrames, type ViewportOptions } from './viewport';

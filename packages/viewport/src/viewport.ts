@@ -58,6 +58,15 @@ export class RenderLeaseCounter {
   }
 }
 
+/** Frames of one size, whatever size the pane has: for a film or a large still. */
+export interface FixedFrames {
+  readonly canvas: HTMLCanvasElement;
+  /** Draws now, so the canvas can be read in the same task. */
+  render(): void;
+  /** Gives the canvas back to the pane. */
+  end(): void;
+}
+
 /** Facade wiring the independently disposable viewport subsystems. */
 export class Viewport {
   readonly scene: THREE.Scene;
@@ -75,6 +84,7 @@ export class Viewport {
   private frame = 0;
   private dirty = true;
   private disposed = false;
+  private fixed: { width: number; height: number } | null = null;
   private readonly renderLeases = new RenderLeaseCounter(() => this.invalidate());
 
   constructor(options: ViewportOptions) {
@@ -168,9 +178,9 @@ export class Viewport {
 
   resize(): void {
     if (this.disposed) return;
-    const width = Math.max(1, this.container.clientWidth);
-    const height = Math.max(1, this.container.clientHeight);
-    const pixelRatio = Math.min(this.view?.devicePixelRatio ?? 1, 2);
+    const width = this.fixed?.width ?? Math.max(1, this.container.clientWidth);
+    const height = this.fixed?.height ?? Math.max(1, this.container.clientHeight);
+    const pixelRatio = this.fixed ? 1 : Math.min(this.view?.devicePixelRatio ?? 1, 2);
     this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(width, height, false);
     this.camera[cameraRigInternal].resize(width, height);
@@ -186,6 +196,28 @@ export class Viewport {
     this.render();
     this.dirty = false;
     return this.renderer.domElement.toDataURL(mime);
+  }
+
+  /**
+   * Hold the canvas at a size in pixels and draw only when asked. Until `end` the
+   * pane neither redraws by itself nor follows its container, and the camera is the caller's.
+   */
+  fixFrames(width: number, height: number): FixedFrames {
+    if (this.fixed) throw new Error('The viewport already draws frames of a fixed size');
+    const held = { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) };
+    this.fixed = held;
+    this.resize();
+    return {
+      canvas: this.renderer.domElement,
+      render: () => {
+        if (!this.disposed && this.fixed === held) this.render();
+      },
+      end: () => {
+        if (this.fixed !== held) return;
+        this.fixed = null;
+        this.resize();
+      },
+    };
   }
 
   dispose(): void {
@@ -249,7 +281,7 @@ export class Viewport {
 
   private readonly renderFrame = (): void => {
     this.frame = 0;
-    if (this.disposed) return;
+    if (this.disposed || this.fixed) return;
     const wasDirty = this.dirty;
     this.dirty = false;
     const controlsChanged = this.camera[cameraRigInternal].update();

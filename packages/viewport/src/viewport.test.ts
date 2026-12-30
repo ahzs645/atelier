@@ -119,4 +119,44 @@ describe('Viewport lifecycle', () => {
     expect(setSize).toHaveBeenCalledTimes(2);
     expect(requestFrame).toHaveBeenCalledOnce();
   });
+
+  it('holds one frame size for a film, draws only when asked, and goes back to its pane', () => {
+    const container = document.createElement('div');
+    Object.defineProperties(container, { clientWidth: { configurable: true, value: 640 }, clientHeight: { configurable: true, value: 320 } });
+    const canvas = document.createElement('canvas');
+    const [setPixelRatio, setSize, render] = [vi.fn(), vi.fn(), vi.fn()];
+    const renderer = {
+      domElement: canvas, shadowMap: {}, setPixelRatio, setSize, render, dispose: vi.fn(),
+    } as unknown as THREE.WebGLRenderer;
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((frame) => frames.push(frame));
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+    const viewport = new Viewport({ container, postProcessing: false, rendererFactory: () => renderer });
+    const release = viewport.acquireRenderLease('preview');
+
+    const film = viewport.fixFrames(1080, 1920);
+    expect(film.canvas).toBe(canvas);
+    expect(setSize).toHaveBeenLastCalledWith(1080, 1920, false);
+    expect(setPixelRatio).toHaveBeenLastCalledWith(1);
+    expect((viewport.camera.camera as THREE.PerspectiveCamera).aspect).toBeCloseTo(9 / 16);
+    expect(() => viewport.fixFrames(100, 100)).toThrow(/already/);
+    // The pane changes size and its loop comes round while the film is made.
+    window.dispatchEvent(new Event('resize'));
+    expect(setSize).toHaveBeenLastCalledWith(1080, 1920, false);
+    render.mockClear();
+    frames.splice(0).forEach((frame) => frame(0));
+    expect(render).not.toHaveBeenCalled();
+    film.render();
+    expect(render).toHaveBeenCalledOnce();
+
+    film.end();
+    film.end();
+    expect(setSize).toHaveBeenLastCalledWith(640, 320, false);
+    film.render();
+    expect(render).toHaveBeenCalledOnce();
+    frames.splice(0).forEach((frame) => frame(0));
+    expect(render).toHaveBeenCalledTimes(2);
+    release();
+    viewport.dispose();
+  });
 });
