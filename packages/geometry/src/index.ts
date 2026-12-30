@@ -90,3 +90,5 @@ export { foldStack } from "./foldStack";
 export type { FoldStackArc, FoldStackLayer } from "./foldStack";
 export { cutAlong, flattenSurface } from "./flatten";
 export type { CutMesh, FlattenInput, FlattenResult } from "./flatten";
+export { BendCurve, bentSheet, meshBentSheet } from "./sheetBend";
+export type { BendSpan, BentPoint, BentSheetMesh, SheetBend } from "./sheetBend";

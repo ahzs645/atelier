@@ -321,6 +321,21 @@ export class SurfaceMap {
   principalStretch(): Float32Array
 }
 
+/**
+ * A sheet curved in one direction: straight along its rulings, unstretched across
+ * them. Spans run in order from `start`; a span of length 0 is a sharp crease.
+ */
+export interface SheetBend { origin: Vec2; angle: number; start: number; spans: readonly BendSpan[] }
+export function bentSheet(bend: SheetBend): {
+  curve: BendCurve
+  distance(point: Vec2): number                    // flat distance across the rulings
+  place(point: Vec2, lift?: number): BentPoint     // { position: [x, height, y], normal }
+}
+/** Mesh it with a cut along every ruling that needs one. Feeds a SurfaceMap as it is. */
+export function meshBentSheet(input: {
+  outer: Polyline; holes?: Polyline[]; bend: SheetBend; maxTurn?: number; creaseMargin?: number
+}): BentSheetMesh
+
 /** Flat length each layer of a stack needs to go round one bend, inside first. */
 export function foldStack(
   layers: readonly FoldStackLayer[], innerRadius: number, angle: number,
