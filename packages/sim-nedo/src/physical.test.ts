@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { nedoReferenceContact, nedoReferenceMaterial, prepareDeformableSurface } from "@atelier/sim/surface";
 import { prepareSurfacePotential } from "./physical";
 import { prepareBrowserContact } from "./contact";
+import { edgeEdge } from "./contact-geometry";
+import type { Vec3 } from "./vector";
 
 const quad = [0, 0, 0, .12, 0, 0, .12, .12, 0, 0, .12, 0];
 const faces = [0, 1, 2, 0, 2, 3];
@@ -135,6 +137,49 @@ describe("browser contact", () => {
     expect(result.positions[14]).toBeGreaterThan(0);
     expect(result.positions[14]).toBeLessThan(first.positions[14]);
     expect(first).toEqual(original);
+  });
+
+  it.each([6e-7, 1.0002e-6])("locates a shallow crossing with slope %s in either edge order", slope => {
+    // The intersection lies three eighths along each segment. The two
+    // slopes put the old squared-sine test on opposite sides of 1e-12.
+    const a: Vec3 = [0, 0, 0], b: Vec3 = [1, 0, 0];
+    const c: Vec3 = [0, -.375 * slope, 0], d: Vec3 = [1, .625 * slope, 0];
+    for (const hit of [edgeEdge(a, b, c, d), edgeEdge(c, d, a, b)]) {
+      expect(Math.hypot(...hit.separation)).toBeLessThan(1e-14);
+      expect(hit.weights[1]).toBeCloseTo(.375, 12);
+      expect(-hit.weights[3]).toBeCloseTo(.375, 12);
+    }
+    expect(edgeEdge(d, c, b, a).weights[1]).toBeCloseTo(.625, 12);
+  });
+
+  it("keeps the first endpoint for an exactly parallel tie", () => {
+    const hit = edgeEdge([0, 0, 0], [1, 0, 0], [-.25, .001, 0], [.75, .001, 0]);
+    expect(hit.weights).toEqual([1, 0, -.75, -.25]);
+    expect(hit.separation).toEqual([0, -.001, 0]);
+  });
+
+  it("checks the initial gap of nearly parallel edges at their interiors", () => {
+    const check = (z: number) => {
+      // Each 3 m triangle is just 0.1 μm wide. Their projected long edges
+      // meet at the origin even though the endpoints clear the cutoff.
+      const positionsM = [
+        -1.5, 0, 0, 1.5, 0, 0, -1.5, -.1e-6, 0,
+        -1.5, -1.4e-6, z, 1.5, 1.4e-6, z, -1.5, -1.5e-6, z,
+      ];
+      const surface = prepareDeformableSurface({
+        positionsM, restPositionsM: positionsM, triangles: [0, 1, 2, 3, 4, 5],
+        materials: [nedoReferenceMaterial("test")], seams: [], collision: nedoReferenceContact(),
+        provenance: { application: "test", documentRevision: "crossing",
+          pieces: [{ id: "a", start: 0, count: 3 }, { id: "b", start: 3, count: 3 }] },
+      });
+      const { faces, edges } = prepareSurfacePotential(surface);
+      const contact = prepareBrowserContact(surface, faces, edges);
+      contact.checkInitial(Float32Array.from(positionsM));
+    };
+    expect(() => check(0)).toThrow(/touching/);
+    // Nearest FP32 values on either side of the one-micrometre cutoff.
+    expect(() => check(1e-6)).toThrow(/touching/);
+    expect(() => check(1.0000001e-6)).not.toThrow();
   });
 
   it("truncates a fast through-surface proposal in a near-parallel layer pair", () => {

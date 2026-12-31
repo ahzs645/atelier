@@ -90,12 +90,24 @@ export function vertexTriangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3): ClosestFeatu
   return result(vb / (va + vb + vc), vc / (va + vb + vc));
 }
 
+// Below this squared sine, subtracting the two Gram products loses
+// more than half of the available precision.
+const nearParallel = Math.sqrt(Number.EPSILON);
+
 export function edgeEdge(a: Vec3, b: Vec3, c: Vec3, d: Vec3): ClosestFeature {
   const u = sub(b, a), v = sub(d, c), w = sub(a, c);
   const uu = norm2(u), vv = norm2(v), uv = dot(u, v), wu = dot(w, u), wv = dot(w, v);
   if (uu <= 1e-20 || vv <= 1e-20) throw new Error("Degenerate contact edge.");
-  const denominator = uu * vv - uv * uv;
-  let s = denominator > 1e-12 * uu * vv ? clamp((uv * wv - wu * vv) / denominator, 0, 1) : 0;
+  const product = uu * vv, denominator = product - uv * uv;
+  let s: number;
+  if (denominator > nearParallel * product) {
+    s = clamp((uv * wv - wu * vv) / denominator, 0, 1);
+  } else {
+    // Equivalent cross products preserve shallow interior crossings.
+    // Exactly parallel edges keep the original first-endpoint tie break.
+    const axis = cross(u, v), squared = norm2(axis);
+    s = squared > 0 ? clamp(dot(cross(v, w), axis) / squared, 0, 1) : 0;
+  }
   const t = clamp((uv * s + wv) / vv, 0, 1);
   s = clamp((uv * t - wu) / uu, 0, 1);
   return {
