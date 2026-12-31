@@ -94,6 +94,26 @@ describe('history during document changes', () => {
     history.dispose();
   });
 
+  it('keeps unsaved undo points after quota failure and retries on the next bind', async () => {
+    let record: Awaited<ReturnType<HistoryPersistence<unknown>['load']>> = saved('bag');
+    const save = vi.fn<HistoryPersistence<unknown>['save']>(async (_id, undo, redo) => {
+      record = { undo, redo };
+    }).mockRejectedValueOnce(new Error('quota full'));
+    const load = vi.fn(async () => record);
+    const onError = vi.fn();
+    const history = new History({ persist: { ...store(), save, load }, onError });
+    expect(await history.bind('bag')).toBe(true);
+    history.push(doc('bag', 4), 'Fresh edit');
+    expect(await history.bind('bag')).toBe(false);
+    expect(history.labels).toEqual(['Restored', 'Fresh edit']);
+    expect(onError).toHaveBeenCalledWith('Failed to persist history: quota full');
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(await history.bind('bag')).toBe(true);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(history.labels).toEqual(['Restored', 'Fresh edit']);
+    history.dispose();
+  });
+
   it('keeps another document usable and retries after a slow save fails', async () => {
     const gate = deferred<void>();
     const save = vi.fn(store().save).mockImplementationOnce(async () => {
