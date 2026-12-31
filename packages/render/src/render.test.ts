@@ -5,6 +5,7 @@ import { clampFireflies } from './denoise';
 import {
   prepareSceneForPathTracing,
   prepareStudioScene,
+  solidTraceBackground,
   validateStillRenderOptions,
 } from './still';
 
@@ -298,6 +299,22 @@ describe('prepareSceneForPathTracing', () => {
     prepared.dispose();
     geometry.dispose();
     for (const material of mesh.material) material.dispose();
+  });
+});
+
+describe('solidTraceBackground', () => {
+  it.each(['#ffffff', '#fefefe', '#7cc1ee', '#000000'])('initializes every texel for %s', hex => {
+    const color = new THREE.Color(hex);
+    const map = solidTraceBackground(color);
+    try {
+      const pixel = [...color.toArray(), 1];
+      expect(map.image.data).toEqual(new Float32Array([...pixel, ...pixel]));
+      expect(map.mapping).toBe(THREE.EquirectangularReflectionMapping);
+      expect(map.colorSpace).toBe(THREE.LinearSRGBColorSpace);
+      expect(map.version).toBeGreaterThan(0);
+    } finally {
+      map.dispose();
+    }
   });
 });
 

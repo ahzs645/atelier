@@ -66,32 +66,28 @@ function assertNotAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
 }
 
-function cropPaddedTile(
-  source: ImageData,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-  tileSide: number,
-): ImageData {
-  const output = new Uint8ClampedArray(tileSide * tileSide * 4);
-  const sourceStride = source.width * 4;
-  const outputStride = tileSide * 4;
-  for (let row = 0; row < tileSide; row += 1) {
-    const sourceRow = y + Math.min(row, height - 1);
-    const sourceOffset = sourceRow * sourceStride + x * 4;
-    const outputOffset = row * outputStride;
-    output.set(source.data.subarray(sourceOffset, sourceOffset + width * 4), outputOffset);
-    const lastPixel = outputOffset + (width - 1) * 4;
-    for (let column = width; column < tileSide; column += 1) {
-      const target = outputOffset + column * 4;
-      output[target] = output[lastPixel];
-      output[target + 1] = output[lastPixel + 1];
-      output[target + 2] = output[lastPixel + 2];
-      output[target + 3] = output[lastPixel + 3];
-    }
-  }
-  return new ImageData(output, tileSide, tileSide);
+/** Balance the useful span across each axis, adding context only at
+ * internal seams. The model already pads its own inference batches.
+ * A 1200 × 900 still needs two 664 × 900 crops, not four 1024² squares. */
+export function denoiseAxis(length: number) {
+  const margin = DENOISE_TILE_OVERLAP;
+  const count = Math.max(1, Math.ceil((length - 2 * margin) / (MAX_DENOISE_SIDE - 2 * margin)));
+  // Split the usable width after allocating both margins at each internal
+  // seam. At the image boundary we can spend that margin on real pixels.
+  const available = length + 2 * margin * (count - 1);
+  return Array.from({ length: count }, (_, i) => {
+    const origin = Math.floor(i * available / count) - i * 2 * margin;
+    const end = Math.floor((i + 1) * available / count) - i * 2 * margin;
+    const start = i === 0 ? origin : origin + margin;
+    const stop = i === count - 1 ? end : end - margin;
+    return { origin, size: end - origin, start, used: stop - start };
+  });
+}
+
+function cropTile(source: ImageData, x: number, y: number, width: number, height: number): ImageData {
+  const tile = new ImageData(width, height);
+  copyTile(tile, source, x, y, width, height, 0, 0);
+  return tile;
 }
 
 function copyTile(
@@ -124,6 +120,10 @@ function createDenoiser(
   const denoiser = new DenoiserClass('webgl');
   denoiser.hdr = false;
   denoiser.srgb = true;
+  // The path tracer and the preview still own their GPU resources during
+  // inference. Run one 256 px tile at a time, so all batches (including
+  // the final partial batch) use one set of tensor shapes and shaders.
+  denoiser.batchSize = 1;
   denoiser.quality = options.quality ?? 'balanced';
   denoiser.height = height;
   denoiser.width = width;
@@ -131,8 +131,21 @@ function createDenoiser(
   denoiser.inputMode = 'imgData';
   denoiser.outputMode = 'imgData';
   if (options.onProgress) denoiser.onProgress(options.onProgress);
-  options.signal?.addEventListener('abort', () => denoiser.abort(), { once: true });
   return denoiser;
+}
+
+// denoiser 0.0.11 calls instanceof HTMLImageElement in its image entry
+// point. The public three-channel tensor input is safe in a dedicated worker.
+// The library maps normalized normal-guide RGB from [0, 1] to [-1, 1].
+export function rgbFloats(image: ImageData): Float32Array {
+  const { data } = image;
+  const rgb = new Float32Array(image.width * image.height * 3);
+  for (let i = 0, j = 0; i < data.length; i += 4) {
+    rgb[j++] = data[i] / 255;
+    rgb[j++] = data[i + 1] / 255;
+    rgb[j++] = data[i + 2] / 255;
+  }
+  return rgb;
 }
 
 async function executeDenoiser(
@@ -148,6 +161,8 @@ async function executeDenoiser(
     options,
   );
   let built = false;
+  const abort = () => denoiser.abort();
+  options.signal?.addEventListener('abort', abort, { once: true });
   try {
     // Preload the exact collection that execute() will request. Besides
     // handling Vite-fingerprinted package assets, this avoids a denoiser 0.0.11
@@ -171,20 +186,28 @@ async function executeDenoiser(
       };
     };
     await internal.weights.getCollection(collection, weightsFile);
-    const result = await denoiser.execute(
-      image,
-      options.albedo,
-      options.normal,
-    );
+    assertNotAborted(options.signal);
+    const inWorker = typeof HTMLImageElement === 'undefined';
+    if (inWorker) {
+      denoiser.setInputData('color', rgbFloats(image), { channels: 3 });
+      if (options.albedo) denoiser.setInputData('albedo', rgbFloats(options.albedo), { channels: 3 });
+      if (options.normal) denoiser.setInputData('normal', rgbFloats(options.normal), { channels: 3 });
+    }
+    const result = inWorker
+      ? await denoiser.execute()
+      : await denoiser.execute(image, options.albedo, options.normal);
     built = true;
     assertNotAborted(options.signal);
     if (!(result instanceof ImageData)) {
       throw new Error('Denoiser returned an unsupported image format.');
     }
+    // Denoising acts on RGB only. Preserve the original coverage mask.
+    for (let i = 3; i < image.data.length; i += 4) result.data[i] = image.data[i];
     return result;
   } finally {
     // denoiser@0.0.11 assumes its UNet was built and throws from dispose()
     // when model loading failed, which would otherwise hide the useful error.
+    options.signal?.removeEventListener('abort', abort);
     if (built) denoiser.dispose();
   }
 }
@@ -193,6 +216,12 @@ export async function denoiseImage(
   input: ImageData,
   options: DenoiseImageOptions = {},
 ): Promise<ImageData> {
+  assertNotAborted(options.signal);
+  for (const guide of [options.albedo, options.normal]) {
+    if (guide && (input.width !== guide.width || input.height !== guide.height)) {
+      throw new RangeError('Denoise guides must match the image size.');
+    }
+  }
   const image = options.fireflyClamp === false ? input : clampFireflies(input);
   const { Denoiser: DenoiserClass } = await import('denoiser');
   assertNotAborted(options.signal);
@@ -200,78 +229,25 @@ export async function denoiseImage(
     return executeDenoiser(DenoiserClass, image, options);
   }
 
-  const stride = MAX_DENOISE_SIDE - DENOISE_TILE_OVERLAP * 2;
-  const columns = Math.ceil(image.width / stride);
-  const rows = Math.ceil(image.height / stride);
-  const tileCount = columns * rows;
+  const columns = denoiseAxis(image.width), rows = denoiseAxis(image.height);
+  const tileCount = columns.length * rows.length;
   const output = new ImageData(image.width, image.height);
   let completed = 0;
-
-  for (let row = 0; row < rows; row += 1) {
-    for (let column = 0; column < columns; column += 1) {
+  for (const y of rows) {
+    for (const x of columns) {
       assertNotAborted(options.signal);
-      const targetX = column * stride;
-      const targetY = row * stride;
-      const innerWidth = Math.min(stride, image.width - targetX);
-      const innerHeight = Math.min(stride, image.height - targetY);
-      const cropX = Math.max(0, targetX - DENOISE_TILE_OVERLAP);
-      const cropY = Math.max(0, targetY - DENOISE_TILE_OVERLAP);
-      const cropWidth = Math.min(
-        MAX_DENOISE_SIDE,
-        image.width - cropX,
-      );
-      const cropHeight = Math.min(
-        MAX_DENOISE_SIDE,
-        image.height - cropY,
-      );
-      const tile = cropPaddedTile(
-        image,
-        cropX,
-        cropY,
-        cropWidth,
-        cropHeight,
-        MAX_DENOISE_SIDE,
-      );
-      const albedoTile = options.albedo
-        ? cropPaddedTile(
-            options.albedo,
-            cropX,
-            cropY,
-            cropWidth,
-            cropHeight,
-            MAX_DENOISE_SIDE,
-          )
-        : undefined;
-      const normalTile = options.normal
-        ? cropPaddedTile(
-            options.normal,
-            cropX,
-            cropY,
-            cropWidth,
-            cropHeight,
-            MAX_DENOISE_SIDE,
-          )
-        : undefined;
-      const denoised = await executeDenoiser(DenoiserClass, tile, {
+      const crop = (data: ImageData) => cropTile(data, x.origin, y.origin, x.size, y.size);
+      const denoised = await executeDenoiser(DenoiserClass, crop(image), {
         ...options,
-        albedo: albedoTile,
-        normal: normalTile,
+        albedo: options.albedo && crop(options.albedo),
+        normal: options.normal && crop(options.normal),
         onProgress: options.onProgress
           ? (progress) => options.onProgress?.(
             Math.min(1, (completed + progress) / tileCount),
           )
           : undefined,
       });
-      copyTile(
-        output,
-        denoised,
-        targetX - cropX,
-        targetY - cropY,
-        innerWidth,
-        innerHeight,
-        targetX,
-        targetY,
-      );
+      copyTile(output, denoised, x.start - x.origin, y.start - y.origin, x.used, y.used, x.start, y.start);
       completed += 1;
       options.onProgress?.(completed / tileCount);
     }

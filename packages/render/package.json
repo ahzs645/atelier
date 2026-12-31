@@ -4,7 +4,11 @@
   "type": "module",
   "license": "MIT",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./studio": "./src/studio.ts",
+    "./vite": "./src/vite.ts",
+    "./finishes": "./src/finishes.ts",
+    "./output": "./src/output.ts"
   },
   "types": "./src/index.ts",
   "files": [
@@ -16,6 +20,9 @@
   },
   "dependencies": {
     "denoiser": "0.0.11",
+    "fflate": "0.8.4",
+    "gifenc": "1.0.3",
+    "mediabunny": "1.66.8",
     "three-gpu-pathtracer": "0.0.28",
     "three-mesh-bvh": "0.9.18",
     "xatlas-web": "0.1.0"
@@ -25,6 +32,7 @@
   },
   "devDependencies": {
     "@types/three": "^0.188.0",
-    "three": "^0.188.0"
+    "three": "^0.188.0",
+    "vite": "^8.1.7"
   }
 }

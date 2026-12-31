@@ -29,3 +29,7 @@ export type {
   StillPreviewOptions,
   StillPreviewUpdate,
 } from './preview';
+export { aspectValues, fitRenderSize, studioPresets } from './output';
+export type { AspectRatio, Dimensions, StudioPreset } from './output';
+export { DEFAULT_STUDIO_VIEW, DEFAULT_PLACEMENT, composeCamera, studioViews } from './studio-camera';
+export type { StudioView, StudioCamera, StudioPlacement, StudioProjection } from './studio-camera';

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
+import { compositeStudio } from './composite';
+import { composeCamera, DEFAULT_PLACEMENT, DEFAULT_STUDIO_VIEW, placeModel, type StudioPlacement, type StudioView } from './studio-camera';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { WebGLPathTracer } from 'three-gpu-pathtracer';
 import { denoiseImage } from './denoise';
 import type { DenoiseQuality } from './denoise';
 
@@ -26,6 +27,9 @@ export interface StillRenderSource {
 export interface StillStudioSettings {
   backgroundColor: string;
   floorVisible: boolean;
+  /** Show a clear product background, retaining only floor shadow coverage. */
+  transparent?: boolean;
+  placement?: StudioPlacement;
   floorColor: string;
   keyAngle: number;
   keyIntensity: number;
@@ -37,6 +41,7 @@ export interface StillStudioSettings {
 export const DEFAULT_STILL_STUDIO_SETTINGS: Readonly<StillStudioSettings> = {
   backgroundColor: '#ffffff',
   floorVisible: true,
+  transparent: false,
   floorColor: '#f4f4f4',
   keyAngle: 60,
   keyIntensity: 8,
@@ -60,6 +65,10 @@ export interface StillRenderOptions {
   denoiseQuality?: DenoiseQuality;
   denoiseWeightsUrl?: string;
   signal?: AbortSignal;
+  /** Finish at the next complete sample, keeping denoise and PNG encoding. */
+  finishSignal?: AbortSignal;
+  /** Fast raster output uses the preview rig at the actual output resolution. */
+  method?: 'path-trace' | 'screenshot';
   onProgress?: (progress: StillRenderProgress) => void;
 }
 
@@ -490,6 +499,12 @@ export function prepareSceneForPathTracing(
 export interface StudioPreparation {
   camera: THREE.Camera;
   target: THREE.Vector3;
+  bounds: THREE.Sphere;
+  readonly floorVisible: boolean;
+  setView: (view: StudioView, aspect: number) => THREE.Camera;
+  sync: () => void;
+  configureShadows: (renderer: THREE.WebGLRenderer) => void;
+  shadowMask: (renderer: THREE.WebGLRenderer) => ImageData | undefined;
   update: (settings: Partial<StillStudioSettings>) => void;
   dispose: () => void;
 }
@@ -630,51 +645,38 @@ export function prepareStudioScene(
     ? center.clone()
     : groundBounds.getCenter(new THREE.Vector3());
 
-  // Match the reference renderer's authored 90 mm / 36 x 24 mm camera and
-  // default 35° orbit, compensating for PackCAD's graph-to-Atelier axis
-  // conversion by rotating the horizontal orbit half a turn. A studio still
-  // should be deterministic even when the editor is currently in 2D or its
-  // last 3D orbit was left behind the package.
-  const fov = settings.fov;
-  // The source renderer frames a normalized bounding sphere at 1.05 radii.
-  // Using the previous box projection with a 0.85 multiplier made the base
-  // clip out of the final still even though the live composition looked close.
-  const fillRatio = 1.05;
-  const camera = cameraOverride
-    ? cloneCameraForAspect(cameraOverride, aspect)
-    : new THREE.PerspectiveCamera(
-        fov,
-        aspect,
-        Math.max(radius * 1e-3, 1e-5),
-        radius * 100,
-      );
-  const azimuth = THREE.MathUtils.degToRad(35 + 180);
-  const elevation = THREE.MathUtils.degToRad(18);
-  const horizontal = Math.cos(elevation);
-  const direction = new THREE.Vector3(
-    horizontal * Math.sin(azimuth),
-    Math.sin(elevation),
-    horizontal * Math.cos(azimuth),
-  );
-  const cameraAzimuthDegrees = THREE.MathUtils.radToDeg(azimuth);
-  if (!cameraOverride) {
-    const halfFov = THREE.MathUtils.degToRad(fov) / 2;
-    const distance = radius * fillRatio / Math.sin(halfFov);
-    camera.position.copy(center).addScaledVector(direction, distance);
-    const perspectiveCamera = camera as THREE.PerspectiveCamera;
-    perspectiveCamera.near = Math.max(distance * 0.05, radius * 0.01);
-    // The physical sweep extends well behind the model.
-    perspectiveCamera.far = distance + radius * 80;
-    camera.lookAt(center);
-    perspectiveCamera.updateProjectionMatrix();
-    camera.updateMatrixWorld(true);
-  }
-
   const removedLights: THREE.Light[] = [];
   scene.traverse((object) => {
     if (object instanceof THREE.Light) removedLights.push(object);
   });
   removedLights.forEach((light) => light.removeFromParent());
+
+  // Keep a fixed pivot in model space. Grounding a tilted model or raising
+  // it changes the world-space orbit target without changing the user's pan.
+  sphere.radius = radius;
+  const modelBounds = sphere.clone();
+  const product = new THREE.Group();
+  product.name = 'Atelier studio product';
+  product.add(...scene.children.slice());
+  scene.add(product);
+  let cachedBase: number | undefined;
+  const place = () => {
+    cachedBase = placeModel(product, modelBounds, bounds.min.y, settings.placement ?? DEFAULT_PLACEMENT, cachedBase);
+    center.copy(modelBounds.center).applyMatrix4(product.matrixWorld);
+  };
+  if (settings.placement) place();
+  const contactCenter = new THREE.Vector3();
+
+  // A captured preview camera already includes the initial placement.
+  let camera = cameraOverride
+    ? cloneCameraForAspect(cameraOverride, aspect)
+    : composeCamera(sphere, aspect, settings.fov, DEFAULT_STUDIO_VIEW);
+  const forward = new THREE.Vector3();
+  const azimuth = () => {
+    camera.getWorldDirection(forward);
+    return Math.atan2(-forward.x, -forward.z);
+  };
+  let cameraAzimuthDegrees = THREE.MathUtils.radToDeg(azimuth());
 
   const lightPosition = (
     azimuthDegrees: number,
@@ -737,6 +739,7 @@ export function prepareStudioScene(
   previewShadow.shadow.camera.bottom = -radius * 3;
   previewShadow.shadow.camera.near = radius * 0.01;
   previewShadow.shadow.camera.far = radius * 12;
+  previewShadow.shadow.radius = 6;
   previewShadow.shadow.bias = -0.00005;
   previewShadow.shadow.normalBias = radius * 0.00015;
   if (rasterShadows) scene.add(shadowTarget, previewShadow);
@@ -748,63 +751,38 @@ export function prepareStudioScene(
     roughness: 1,
     side: THREE.DoubleSide,
   });
-  const floor = new THREE.Mesh(floorGeometry, floorMaterial);
+  const shadowMaterial = new THREE.ShadowMaterial({ opacity: 0.34, side: THREE.DoubleSide, depthWrite: false });
+  const floor = new THREE.Mesh<THREE.BufferGeometry, THREE.Material>(floorGeometry, floorMaterial);
   floor.name = 'Atelier studio sweep';
-  // The reference points the cyclorama away from the camera. Our imported
-  // PackCAD graph uses the opposite horizontal convention, hence the extra PI.
-  floor.rotation.y = azimuth + Math.PI;
+  floor.rotation.y = azimuth() + Math.PI;
   floor.position.set(center.x, bounds.min.y - radius * 0.00075, center.z);
   floor.receiveShadow = true;
   scene.add(floor);
 
-  // The source preview supplements its raster lighting with a soft contact
-  // shadow. RectAreaLight has no WebGL shadow map, so use a single transparent
-  // receiver decal in the live preview only. Vertex alpha provides the soft
-  // falloff in one draw; a dense stack of transparent disks is costly while
-  // orbiting and creates visible rings. The final path trace does not add this
-  // mesh and calculates the physical area-light shadow.
-  const contactShadow = new THREE.Group();
-  contactShadow.name = 'Atelier studio contact shadow';
-  const contactShadowGeometries: THREE.BufferGeometry[] = [];
-  const contactShadowMaterials: THREE.Material[] = [];
-  // Give the decal enough depth to overlap the package's support footprint in
-  // perspective. A narrow ellipse projects below the front edge and reads as
-  // a detached shadow even when it is physically on the same ground plane.
-  const contactShadowLayers = [{ x: 0.9, z: 0.82 }];
-  contactShadowLayers.forEach((layer, index) => {
-    const geometry = new THREE.CircleGeometry(1, 64);
-    const position = geometry.getAttribute('position');
-    const colors = new Float32Array(position.count * 4);
-    for (let vertex = 0; vertex < position.count; vertex += 1) {
-      const radialDistance = Math.min(
-        1,
-        Math.hypot(position.getX(vertex), position.getY(vertex)),
-      );
-      const offset = vertex * 4;
-      colors[offset] = 1;
-      colors[offset + 1] = 1;
-      colors[offset + 2] = 1;
-      colors[offset + 3] = 0.14 * (1 - radialDistance);
+  // One smoothly filtered footprint supplements the raster shadow. A texture
+  // avoids seams at the shared center of a transparent triangle fan.
+  const size = 64;
+  const pixels = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; ++y) {
+    for (let x = 0; x < size; ++x) {
+      const u = (x + .5) * 2 / size - 1;
+      const v = (y + .5) * 2 / size - 1;
+      const falloff = Math.max(0, 1 - u * u - v * v);
+      pixels[(y * size + x) * 4 + 1] = Math.round(255 * falloff * falloff);
     }
-    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 4));
-    const material = new THREE.MeshBasicMaterial({
-      color: '#0e0f13',
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      transparent: true,
-      vertexColors: true,
-    });
-    const layerMesh = new THREE.Mesh(geometry, material);
-    layerMesh.name = `Atelier studio contact shadow ${index + 1}`;
-    layerMesh.rotation.x = -Math.PI / 2;
-    layerMesh.scale.set(radius * layer.x, radius * layer.z, 1);
-    layerMesh.renderOrder = 1;
-    layerMesh.castShadow = false;
-    layerMesh.receiveShadow = false;
-    contactShadow.add(layerMesh);
-    contactShadowGeometries.push(geometry);
-    contactShadowMaterials.push(material);
-  });
+  }
+  const footprint = new THREE.DataTexture(pixels, size, size);
+  footprint.magFilter = footprint.minFilter = THREE.LinearFilter;
+  footprint.needsUpdate = true;
+  const contactShadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(radius * 1.8, radius * 1.64),
+    new THREE.MeshBasicMaterial({
+      color: '#0e0f13', alphaMap: footprint, opacity: .42, depthWrite: false, transparent: true,
+    }),
+  );
+  contactShadow.name = 'Atelier studio contact shadow';
+  contactShadow.rotation.x = -Math.PI / 2;
+  contactShadow.renderOrder = 1;
   if (rasterShadows) scene.add(contactShadow);
 
   if (rasterShadows) {
@@ -812,24 +790,45 @@ export function prepareStudioScene(
       if (
         object instanceof THREE.Mesh
         && object !== floor
-        && object.parent !== contactShadow
+        && object !== contactShadow
       ) {
         object.castShadow = true;
+        object.receiveShadow = true;
       }
     });
   }
+
+  const configureShadows = (renderer: THREE.WebGLRenderer) => {
+    renderer.shadowMap.enabled = true;
+    const soft = renderer.extensions.has('EXT_color_buffer_float');
+    renderer.shadowMap.type = soft ? THREE.VSMShadowMap : THREE.PCFShadowMap;
+    if (soft) {
+      previewShadow.shadow.mapSize.set(512, 512);
+      previewShadow.shadow.radius = 18;
+      previewShadow.shadow.blurSamples = 16;
+      previewShadow.shadow.bias = -.001;
+      previewShadow.shadow.normalBias = radius * .002;
+    }
+  };
 
   const environment = studioEnvironment();
   scene.environment = environment;
   scene.environmentIntensity = settings.ambientIntensity;
   scene.background = new THREE.Color(settings.backgroundColor);
 
-  const update = (next: Partial<StillStudioSettings>): void => {
-    settings = { ...settings, ...next };
+  let shadowOnly = false;
+  const sync = (): void => {
+    // Keep the curved sweep behind the subject. Underneath the package
+    // the floor would occlude the entire image, so suspend it for that view.
+    const angle = azimuth();
+    cameraAzimuthDegrees = THREE.MathUtils.radToDeg(angle);
+    floor.rotation.y = angle + Math.PI;
+    const floorInView = settings.floorVisible && camera.position.y > floor.position.y;
+    const useShadow = rasterShadows || shadowOnly;
     // In WebGL, RectAreaLight cannot cast shadows. Transfer part of the key's
     // energy to the directional surrogate rather than adding a nearly
     // invisible shadow light on top of the full area-light contribution.
-    key.intensity = rasterShadows
+    key.intensity = useShadow
       ? settings.keyIntensity * 0.65
       : settings.keyIntensity;
     key.position.copy(lightPosition(
@@ -845,37 +844,103 @@ export function prepareStudioScene(
       6.7,
     ));
     fill.lookAt(center);
-    previewShadow.intensity = rasterShadows ? settings.keyIntensity * 0.35 : 0;
+    previewShadow.intensity = useShadow ? settings.keyIntensity * 0.35 : 0;
     previewShadow.position.copy(lightPosition(
       cameraAzimuthDegrees + settings.keyAngle,
       35,
       5,
     ));
+    shadowTarget.position.copy(center);
     previewShadow.target.updateMatrixWorld();
-    floor.visible = settings.floorVisible;
+    floor.visible = floorInView && (!settings.transparent || useShadow);
+    floor.material = settings.transparent ? shadowMaterial : floorMaterial;
     floorMaterial.color.set(settings.floorColor);
+    // Tilted poses rest on a different set of vertices.
+    const tilted = settings.placement?.x || settings.placement?.z;
+    contactCenter.copy(tilted ? modelBounds.center : groundCenter).applyMatrix4(product.matrixWorld);
     contactShadow.position.set(
-      groundCenter.x,
+      contactCenter.x,
       // Above the receiver, but still below the lowest model vertex. This
       // prevents the decal from clipping through the cardboard while orbiting.
       floor.position.y + radius * 0.00025,
-      groundCenter.z,
+      contactCenter.z,
     );
-    contactShadow.visible = rasterShadows && settings.floorVisible;
+    contactShadow.visible = useShadow && floorInView && !(settings.placement?.height);
+  };
+
+  const update = (next: Partial<StillStudioSettings>): void => {
+    const old = settings.placement ?? DEFAULT_PLACEMENT;
+    settings = { ...settings, ...next };
+    const pose = settings.placement ?? DEFAULT_PLACEMENT;
+    const tilt = pose.x !== old.x || pose.z !== old.z;
+    if (tilt) cachedBase = undefined;
+    if (tilt || pose.y !== old.y || pose.height !== old.height) {
+      const previousHeight = center.y;
+      place();
+      camera.position.y += center.y - previousHeight;
+    }
+    sync();
     scene.environmentIntensity = settings.ambientIntensity;
-    scene.background = new THREE.Color(settings.backgroundColor);
-    if (camera instanceof THREE.PerspectiveCamera) {
+    scene.background = settings.transparent ? null : new THREE.Color(settings.backgroundColor);
+    if (camera instanceof THREE.PerspectiveCamera && next.fov !== undefined) {
       camera.fov = settings.fov;
-      camera.aspect = aspect;
       camera.updateProjectionMatrix();
     }
     camera.updateMatrixWorld(true);
   };
-  update(settings);
+  update({});
 
   return {
-    camera,
-    target: center.clone(),
+    get camera() { return camera; },
+    bounds: sphere,
+    get target() { return center.clone(); },
+    get floorVisible() { return floor.visible; },
+    setView(view, aspect) {
+      camera = composeCamera(sphere, aspect, settings.fov, view, camera);
+      sync();
+      return camera;
+    },
+    sync,
+    configureShadows,
+    shadowMask(renderer) {
+      if (!settings.transparent || !settings.floorVisible || camera.position.y <= floor.position.y) return;
+      // A shadow-only receiver preserves the alpha of the studio background.
+      // Trace only the product. Reuse the preview rig for the shadow matte.
+      const original = new Map<THREE.Material, boolean>();
+      const casters = new Map<THREE.Mesh, boolean>();
+      const oldShadows = renderer.shadowMap.enabled;
+      const oldType = renderer.shadowMap.type;
+      shadowOnly = true;
+      try {
+        product.traverseVisible((object) => {
+          if (!(object instanceof THREE.Mesh)) return;
+          casters.set(object, object.castShadow);
+          object.castShadow = true;
+          for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+            if (!original.has(material)) original.set(material, material.colorWrite);
+            material.colorWrite = false;
+          }
+        });
+        configureShadows(renderer);
+        previewShadow.castShadow = true;
+        scene.add(shadowTarget, previewShadow, contactShadow);
+        sync();
+        renderer.setRenderTarget(null);
+        renderer.setClearColor(0, 0);
+        renderer.clear();
+        renderer.render(scene, camera);
+        return canvasImageData(renderer.domElement);
+      } finally {
+        original.forEach((colorWrite, material) => { material.colorWrite = colorWrite; });
+        casters.forEach((cast, mesh) => { mesh.castShadow = cast; });
+        shadowOnly = false;
+        previewShadow.castShadow = rasterShadows;
+        if (!rasterShadows) scene.remove(shadowTarget, previewShadow, contactShadow);
+        renderer.shadowMap.enabled = oldShadows;
+        renderer.shadowMap.type = oldType;
+        sync();
+      }
+    },
     update,
     dispose: () => {
       key.removeFromParent();
@@ -888,8 +953,10 @@ export function prepareStudioScene(
       fill.dispose();
       floorGeometry.dispose();
       floorMaterial.dispose();
-      contactShadowGeometries.forEach((geometry) => geometry.dispose());
-      contactShadowMaterials.forEach((material) => material.dispose());
+      shadowMaterial.dispose();
+      contactShadow.geometry.dispose();
+      contactShadow.material.dispose();
+      footprint.dispose();
       previewShadow.dispose();
       environment.dispose();
     },
@@ -957,33 +1024,52 @@ function frameOrthographicCamera(
   camera.updateMatrixWorld(true);
 }
 
-function canvasImageData(canvas: HTMLCanvasElement): ImageData {
-  const output = document.createElement('canvas');
-  output.width = canvas.width;
-  output.height = canvas.height;
+// three-gpu-pathtracer 0.0.28 leaves its freshly allocated gradient
+// uninitialized if the requested color matches its initial white top stop.
+// Send an initialized constant map to the tracer. Preserve the linear color
+// values and leave the original background in place for the raster guides.
+export function solidTraceBackground(color: THREE.Color): THREE.DataTexture {
+  const { r, g, b } = color;
+  const texture = new THREE.DataTexture(
+    new Float32Array([r, g, b, 1, r, g, b, 1]),
+    2, 1, THREE.RGBAFormat, THREE.FloatType,
+  );
+  texture.mapping = THREE.EquirectangularReflectionMapping;
+  texture.colorSpace = THREE.LinearSRGBColorSpace;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+type OutputCanvas = HTMLCanvasElement | OffscreenCanvas;
+
+export function outputCanvas(width: number, height: number): OutputCanvas {
+  if (typeof document === 'undefined') return new OffscreenCanvas(width, height);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
+export function canvasImageData(canvas: OutputCanvas): ImageData {
+  const output = outputCanvas(canvas.width, canvas.height);
   const context = output.getContext('2d', { willReadFrequently: true });
-  if (!context) throw new Error('Could not create the render output canvas.');
+  if (!context || !('drawImage' in context)) throw new Error('Could not create the render output canvas.');
   context.drawImage(canvas, 0, 0);
   return context.getImageData(0, 0, output.width, output.height);
 }
 
-function imageDataBlob(image: ImageData): Promise<Blob> {
-  const canvas = document.createElement('canvas');
-  canvas.width = image.width;
-  canvas.height = image.height;
+export function imageDataBlob(image: ImageData): Promise<Blob> {
+  const canvas = outputCanvas(image.width, image.height);
   const context = canvas.getContext('2d');
-  if (!context) throw new Error('Could not create the PNG output canvas.');
+  if (!context || !('putImageData' in context)) throw new Error('Could not create the PNG output canvas.');
   context.putImageData(image, 0, 0);
+  if ('convertToBlob' in canvas) return canvas.convertToBlob({ type: 'image/png' });
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (blob) resolve(blob);
       else reject(new Error('PNG encoding failed.'));
     }, 'image/png');
   });
-}
-
-function yieldToBrowser(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 16));
 }
 
 function rasterGuide(
@@ -1057,54 +1143,114 @@ export async function renderStill(
 ): Promise<StillRenderResult> {
   validateStillRenderOptions(options);
   assertNotAborted(options.signal);
-  const samples = options.samples ?? 64;
-  const bounces = options.bounces ?? 3;
+  const samples = options.method === 'screenshot' ? 1 : options.samples ?? 64;
   report(options, 'preparing', 0, 0, samples);
 
-  const canvas = document.createElement('canvas');
+  const screenshot = options.method === 'screenshot';
+  const canvas = outputCanvas(options.width, options.height);
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    antialias: false,
+    antialias: screenshot,
     alpha: true,
     preserveDrawingBuffer: true,
   });
-  renderer.setPixelRatio(1);
-  renderer.setSize(options.width, options.height, false);
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = options.exposure ?? (options.studio ? 0.35 : 1);
+  let prepared: ReturnType<typeof prepareSceneForPathTracing> | undefined;
+  let studio: ReturnType<typeof prepareStudioScene> | undefined;
+  try {
+    renderer.setPixelRatio(1);
+    renderer.setSize(options.width, options.height, false);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = options.exposure ?? (options.studio ? 0.35 : 1);
 
-  let camera = cloneCameraForAspect(
-    source.camera,
-    options.width / options.height,
-  );
-  const prepared = prepareSceneForPathTracing(source.scene);
-  const studio = options.studio
-    ? prepareStudioScene(
-        prepared.scene,
-        options.width / options.height,
-        options.studioSettings,
-        options.studioCamera,
-      )
-    : null;
-  if (studio) {
-    camera = studio.camera;
-  } else if (options.autoFrame && camera instanceof THREE.OrthographicCamera) {
-    frameOrthographicCamera(camera, prepared.scene);
+    const aspect = options.width / options.height;
+    prepared = prepareSceneForPathTracing(source.scene, { preserveMaterialSides: screenshot });
+    if (options.studio) {
+      studio = prepareStudioScene(prepared.scene, aspect, options.studioSettings, options.studioCamera, screenshot);
+    }
+    const camera = studio?.camera ?? cloneCameraForAspect(source.camera, aspect);
+    if (!studio && options.autoFrame && camera instanceof THREE.OrthographicCamera) {
+      frameOrthographicCamera(camera, prepared.scene);
+    }
+    if (screenshot) {
+      studio?.configureShadows(renderer);
+      renderer.render(prepared.scene, camera);
+      const image = canvasImageData(canvas);
+      const blob = await imageDataBlob(image);
+      assertNotAborted(options.signal);
+      report(options, 'complete', 1, 1, 1);
+      return { blob, image, samples: 1, denoised: false, denoiseError: null };
+    }
+    return await traceImage(renderer, prepared.scene, camera, studio, options, samples);
+  } finally {
+    studio?.dispose();
+    prepared?.dispose();
+    renderer.dispose();
+    // This canvas is private to the job. Release its context even if setup failed.
+    renderer.forceContextLoss();
   }
+}
+
+/** Only count a sample after the device has finished it. Without a fence
+ * a fast worker can queue every frame ahead of a slow GPU, which makes
+ * progress and Finish sampling ineffective. Poll without blocking the UI. */
+async function waitForSample(renderer: THREE.WebGLRenderer, signal?: AbortSignal) {
+  const gl = renderer.getContext();
+  if (!('fenceSync' in gl)) throw new Error('Path tracing requires WebGL 2.');
+  const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  if (!fence) throw new Error('Unable to track GPU progress.');
+  try {
+    gl.flush();
+    let delay = 0;
+    while (true) {
+      // WebGL cannot signal a new fence in the same task.
+      await new Promise(resolve => setTimeout(resolve, delay));
+      assertNotAborted(signal);
+      const status = gl.clientWaitSync(fence, 0, 0);
+      if (status === gl.WAIT_FAILED || gl.isContextLost()) throw new Error('The render context was lost.');
+      if (status !== gl.TIMEOUT_EXPIRED) return;
+      delay = Math.min(16, delay + 2);
+    }
+  } finally {
+    gl.deleteSync(fence);
+  }
+}
+
+async function traceImage(
+  renderer: THREE.WebGLRenderer,
+  scene: THREE.Scene,
+  camera: THREE.Camera,
+  studio: ReturnType<typeof prepareStudioScene> | undefined,
+  options: StillRenderOptions,
+  samples: number,
+): Promise<StillRenderResult> {
+  const canvas = renderer.domElement;
+  // Screenshots, turntables and preview-only users do not need the tracer.
+  const { WebGLPathTracer } = await import('three-gpu-pathtracer');
+  assertNotAborted(options.signal);
   const pathTracer = new WebGLPathTracer(renderer);
-  pathTracer.bounces = bounces;
+  pathTracer.bounces = options.bounces ?? 3;
   pathTracer.filterGlossyFactor = 0.5;
   pathTracer.renderDelay = 0;
   pathTracer.fadeDuration = 0;
   pathTracer.minSamples = 1;
   pathTracer.dynamicLowRes = false;
   pathTracer.rasterizeScene = false;
-  pathTracer.renderToCanvas = true;
   pathTracer.tiles.set(2, 2);
+  pathTracer.renderToCanvas = false;
 
+  const background = scene.background;
+  // A solid floorless backdrop is a requested display color. Composite it
+  // after tone mapping so white reads as white at every exposure.
+  const solid = studio && !studio.floorVisible && background instanceof THREE.Color
+    ? background.getHex(THREE.SRGBColorSpace) : undefined;
+  const constant = studio && solid === undefined && background instanceof THREE.Color
+    ? solidTraceBackground(background)
+    : null;
   try {
-    pathTracer.setScene(prepared.scene, camera, {
+    if (solid !== undefined) scene.background = null;
+    else if (constant) scene.background = constant;
+    pathTracer.setScene(scene, camera, {
       onProgress: (progress) => report(
         options,
         'preparing',
@@ -1113,44 +1259,54 @@ export async function renderStill(
         samples,
       ),
     });
+    scene.background = background;
     assertNotAborted(options.signal);
     pathTracer.reset();
     let previousSamples = pathTracer.samples;
     let stalledSince = performance.now();
+    const worker = typeof document === 'undefined';
     while (pathTracer.samples < samples) {
       assertNotAborted(options.signal);
       pathTracer.renderSample();
-      if (pathTracer.samples > previousSamples) {
-        previousSamples = pathTracer.samples;
-        stalledSince = performance.now();
-      } else if (performance.now() - stalledSince > 30_000) {
-        throw new Error('Path tracer did not make progress for 30 seconds.');
+      if (pathTracer.samples === previousSamples) {
+        if (performance.now() - stalledSince > 30_000) {
+          throw new Error('Path tracer did not make progress for 30 seconds.');
+        }
+        // Shader compilation can span many frames.
+        await new Promise(resolve => setTimeout(resolve, 16));
+        continue;
       }
-      const completed = Math.min(samples, Math.floor(pathTracer.samples));
-      report(
-        options,
-        'sampling',
-        Math.min(1, pathTracer.samples / samples),
-        completed,
-        samples,
-      );
-      await yieldToBrowser();
+      previousSamples = pathTracer.samples;
+      if (Number.isInteger(pathTracer.samples)) {
+        await waitForSample(renderer, options.signal);
+        report(options, 'sampling', pathTracer.samples / samples, pathTracer.samples, samples);
+        if (options.finishSignal?.aborted) break;
+      } else if (!worker) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      stalledSince = performance.now();
     }
+    // Tone-map the completed target once. Pausing skips accumulation and
+    // presents the same full sample for normal and early completion.
+    pathTracer.pausePathTracing = true;
+    pathTracer.renderToCanvas = true;
+    pathTracer.renderSample();
+    const rendered = Math.min(samples, Math.floor(pathTracer.samples));
     let image = canvasImageData(canvas);
     let denoised = false;
     let denoiseError: Error | null = null;
     if (options.denoise ?? true) {
-      report(options, 'denoising', 0, samples, samples);
+      report(options, 'denoising', 0, rendered, samples);
       try {
         const albedo = rasterGuide(
           renderer,
-          prepared.scene,
+          scene,
           camera,
           'albedo',
         );
         const normal = rasterGuide(
           renderer,
-          prepared.scene,
+          scene,
           camera,
           'normal',
         );
@@ -1164,7 +1320,7 @@ export async function renderStill(
             options,
             'denoising',
             progress,
-            samples,
+            rendered,
             samples,
           ),
         });
@@ -1174,19 +1330,24 @@ export async function renderStill(
         denoiseError = error instanceof Error ? error : new Error(String(error));
       }
     }
+    assertNotAborted(options.signal);
+    if (solid !== undefined) {
+      compositeStudio(image, undefined, [solid >> 16, (solid >> 8) & 255, solid & 255]);
+    } else if (studio && options.studioSettings?.transparent) {
+      compositeStudio(image, studio.shadowMask(renderer));
+    }
     const blob = await imageDataBlob(image);
-    report(options, 'complete', 1, samples, samples);
+    assertNotAborted(options.signal);
+    report(options, 'complete', 1, rendered, samples);
     return {
       blob,
       image,
-      samples,
+      samples: rendered,
       denoised,
       denoiseError,
     };
   } finally {
     pathTracer.dispose();
-    studio?.dispose();
-    prepared.dispose();
-    renderer.dispose();
+    constant?.dispose();
   }
 }

@@ -1,3 +1,5 @@
+import { svgArc } from "./svgArc";
+import { svgShapes } from "./svgGroups";
 import { flattenCubic } from "@atelier/geometry";
 import type { CubicSegment, Polyline, Vec2 } from "@atelier/geometry";
 import {
@@ -79,7 +81,7 @@ interface ParsedPath {
 
 const PATH_TOKEN = /[a-zA-Z]|[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?/gi;
 
-function parsePathData(data: string): ParsedPath[] {
+function parsePathData(data: string, documentMode: boolean): ParsedPath[] {
   const tokens = data.match(PATH_TOKEN) ?? [];
   const paths: ParsedPath[] = [];
   let vertices: PathVertex[] = [];
@@ -90,7 +92,19 @@ function parsePathData(data: string): ParsedPath[] {
   let previousCubic: Vec2 | null = null;
   let previousQuadratic: Vec2 | null = null;
   const isCommand = (token: string): boolean => /^[a-z]$/i.test(token);
-  const read = (): number => Number.parseFloat(tokens[index++] ?? "NaN");
+  const read = (): number => {
+    const result = Number.parseFloat(tokens[index++] ?? "NaN");
+    if (documentMode && !Number.isFinite(result)) throw new Error("Invalid SVG path coordinates.");
+    return result;
+  };
+  // The two arc flags and the following X value may be adjacent, e.g. 0110.
+  const flag = (): boolean => {
+    const token = tokens[index];
+    if (!token || !/^[01]/.test(token)) throw new Error("Invalid SVG arc flag.");
+    if (token.length === 1) ++index;
+    else tokens[index] = token.slice(1);
+    return token[0] === "1";
+  };
   const hasNumbers = (): boolean =>
     index < tokens.length && !isCommand(tokens[index]);
   const point = (relative: boolean): Vec2 => {
@@ -182,12 +196,20 @@ function parsePathData(data: string): ParsedPath[] {
       previousQuadratic = control;
       previousCubic = null;
     } else if (upper === "A") {
-      read();
-      read();
-      read();
-      read();
-      read();
-      addLine(point(relative));
+      const rx = read(), ry = read(), rotation = read();
+      if (!documentMode) {
+        // Legacy polyline imports retain their original chord topology.
+        read();
+        read();
+        addLine(point(relative));
+        continue;
+      }
+      const large = flag(), sweep = flag(), end = point(relative);
+      if (!rx || !ry) addLine(end);
+      else if (end.x !== current.x || end.y !== current.y) {
+        for (const arc of svgArc(current, end, rx, ry, rotation, large, sweep)) addCubic(arc.c0, arc.c1, arc.p1);
+      }
+      previousCubic = previousQuadratic = null;
     } else {
       index += 1;
     }
@@ -315,7 +337,10 @@ function styleFromAttributes(attrs: ReadonlyMap<string, string>): LineStyle | nu
 export function fromSVG(
   svg: string,
   opts: {
-    unit?: "mm" | "px";
+    /** document reads physical viewport lengths and treats bare sizes as pixels. */
+    unit?: "mm" | "px" | "document";
+    /** Apply nested group transforms, visibility and common CAD stroke styles to geometry. */
+    resolveGroups?: boolean;
     dpi?: number;
     /**
      * Also report each poly's authored spans on `DrawingPoly.segments`, keeping
@@ -334,8 +359,28 @@ export function fromSVG(
     .trim()
     .split(/[\s,]+/)
     .map(Number);
-  let scaleX = opts.unit === "px" ? 25.4 / dpi : 1;
+  let scaleX = opts.unit === "px" || opts.unit === "document" ? 25.4 / dpi : 1;
   let scaleY = scaleX;
+  if (opts.unit === "document" && viewBox.length === 4) {
+    const size = (key: string) => {
+      const value = rootAttrs.get(key)?.trim();
+      return lengthToMm(value && /^[+\d.]+$/.test(value) ? value + "px" : value, dpi);
+    };
+    const width = size("width");
+    const height = size("height");
+    if (!viewBox.every(Number.isFinite) || viewBox[2] <= 0 || viewBox[3] <= 0
+        || (width !== null && width <= 0) || (height !== null && height <= 0)) {
+      throw new Error("Invalid SVG viewport dimensions.");
+    }
+    if (width !== null || height !== null) {
+      scaleX = width !== null ? width / viewBox[2] : height! / viewBox[3];
+      scaleY = height !== null ? height / viewBox[3] : scaleX;
+      const aspect = rootAttrs.get("preserveaspectratio") ?? "";
+      if (aspect !== "none") {
+        scaleX = scaleY = /\bslice\b/.test(aspect) ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
+      }
+    }
+  }
   if (opts.unit === undefined && viewBox.length === 4) {
     const width = lengthToMm(rootAttrs.get("width"), dpi);
     const height = lengthToMm(rootAttrs.get("height"), dpi);
@@ -344,10 +389,12 @@ export function fromSVG(
   }
   const originX = viewBox.length === 4 ? viewBox[0] : 0;
   const originY = viewBox.length === 4 ? viewBox[1] : 0;
-  const convert = (point: Vec2): Vec2 => ({
-    x: (point.x - originX) * scaleX,
-    y: -(point.y - originY) * scaleY,
-  });
+  const identity = (point: Vec2) => point;
+  let apply = identity;
+  const convert = (point: Vec2): Vec2 => {
+    const { x, y } = apply(point);
+    return { x: (x - originX) * scaleX, y: -(y - originY) * scaleY };
+  };
   const polys: DrawingPoly[] = [];
   const texts: DrawingText[] = [];
   const styles = new Map<string, LineStyle>();
@@ -377,34 +424,69 @@ export function fromSVG(
     names.set(layer, layer);
   };
 
+  const documentMode = opts.unit === "document" || Boolean(opts.resolveGroups);
+  const addPath = (data: string, attrs: ReadonlyMap<string, string>) => {
+    const tolerance = (opts.curveToleranceMm ?? 0.25) / Math.max(scaleX, scaleY);
+    for (const path of parsePathData(data, documentMode)) {
+      add(flattenPath(path, tolerance), path.closed, attrs, pathSegments(path));
+    }
+  };
   const elementExpression = /<(path|polygon|polyline|line|rect)\b([^>]*)\/?>/gi;
-  for (const match of svg.matchAll(elementExpression)) {
-    const tag = match[1].toLowerCase();
-    const attrs = attributes(match[2]);
+  function* flatShapes() {
+    for (const match of svg.matchAll(elementExpression)) {
+      yield { tag: match[1].toLowerCase(), attrs: attributes(match[2]), apply: identity };
+    }
+  }
+  for (const shape of opts.resolveGroups ? svgShapes(svg, attributes) : flatShapes()) {
+    const { tag, attrs } = shape;
+    apply = shape.apply;
+    const length = (key: string) => {
+      const value = attrs.get(key) ?? "0";
+      if (!documentMode || !/[a-z]$/i.test(value.trim())) return Number.parseFloat(value);
+      const mm = lengthToMm(value, dpi);
+      if (mm === null) throw new Error("Unsupported SVG length " + value);
+      return mm * dpi / 25.4;
+    };
     if (tag === "path") {
-      const tolerance = (opts.curveToleranceMm ?? 0.25) / Math.max(scaleX, scaleY);
-      for (const path of parsePathData(attrs.get("d") ?? "")) {
-        add(flattenPath(path, tolerance), path.closed, attrs, pathSegments(path));
+      addPath(attrs.get("d") ?? "", attrs);
+    } else if (tag === "circle" || tag === "ellipse") {
+      const x = length("cx"), y = length("cy");
+      const rx = length(tag === "circle" ? "r" : "rx");
+      const ry = length(tag === "circle" ? "r" : "ry");
+      if (rx > 0 && ry > 0) {
+        const arc = "A " + rx + " " + ry + " 0 0 1 ";
+        addPath(`M ${x + rx} ${y} ${arc}${x - rx} ${y} ${arc}${x + rx} ${y} Z`, attrs);
       }
     } else if (tag === "polygon" || tag === "polyline") {
       add(parsePoints(attrs.get("points") ?? ""), tag === "polygon", attrs);
     } else if (tag === "line") {
       add([
         {
-          x: Number.parseFloat(attrs.get("x1") ?? "0"),
-          y: Number.parseFloat(attrs.get("y1") ?? "0"),
+          x: length("x1"),
+          y: length("y1"),
         },
         {
-          x: Number.parseFloat(attrs.get("x2") ?? "0"),
-          y: Number.parseFloat(attrs.get("y2") ?? "0"),
+          x: length("x2"),
+          y: length("y2"),
         },
       ], false, attrs);
     } else {
-      const x = Number.parseFloat(attrs.get("x") ?? "0");
-      const y = Number.parseFloat(attrs.get("y") ?? "0");
-      const width = Number.parseFloat(attrs.get("width") ?? "0");
-      const height = Number.parseFloat(attrs.get("height") ?? "0");
+      const x = length("x");
+      const y = length("y");
+      const width = length("width");
+      const height = length("height");
       if (width > 0 && height > 0) {
+        const rx = Math.min(width / 2, length(attrs.has("rx") ? "rx" : "ry"));
+        const ry = Math.min(height / 2, length(attrs.has("ry") ? "ry" : "rx"));
+        if (documentMode && rx > 0 && ry > 0) {
+          const arc = "A " + rx + " " + ry + " 0 0 1 ";
+          const right = x + width, bottom = y + height;
+          addPath(`M ${x + rx} ${y} H ${right - rx} ${arc}${right} ${y + ry}
+            V ${bottom - ry} ${arc}${right - rx} ${bottom}
+            H ${x + rx} ${arc}${x} ${bottom - ry}
+            V ${y + ry} ${arc}${x + rx} ${y} Z`, attrs);
+          continue;
+        }
         add([
           { x, y },
           { x: x + width, y },
@@ -415,6 +497,7 @@ export function fromSVG(
     }
   }
 
+  apply = identity;
   const textExpression = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
   for (const match of svg.matchAll(textExpression)) {
     const attrs = attributes(match[1]);

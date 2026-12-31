@@ -1,7 +1,7 @@
 # Atelier
 
 A framework-agnostic **CAD editor runtime** for applications that turn flat 2D geometry into
-3D form. It provides the shared document, geometry, viewport, still-rendering, I/O,
+3D form. It provides the shared document, geometry, viewport, rendering, I/O,
 simulation-host, and framework-binding layers while leaving each application's domain solver
 and UI app-owned.
 
@@ -18,11 +18,19 @@ and UI app-owned.
 | `@atelier/geometry` | Pure 2D math, curves, polygon operations, triangulation, topology, nesting, and warping. |
 | `@atelier/core` | Typed documents, commands, transactions, selection, undo/redo history, persistence, and automation. |
 | `@atelier/viewport` | Imperative three.js viewport with cameras, lighting, post-processing, picking, overlays, gizmos, and resource ownership. |
-| `@atelier/render` | Progressive path-traced still rendering with cancellation, progress, PNG output, and a locally bundled denoiser. |
+| [`@atelier/render`](packages/render/README.md) | Shared studio preview, print finishes, worker-based path tracing, local denoising, PNG stills and MP4, GIF or PNG turntables. |
 | `@atelier/io` | Neutral `Drawing` import/export, PDF and cut-file output, plus browser and three.js entry points. |
 | `@atelier/sim` | Solver lifecycle, shared WebGPU device acquisition, and CPU XPBD cloth kernels (distance, dihedral bending, triangle collision) for app-owned solvers. |
 | `@atelier/react` | React hooks and a `ViewportCanvas` binding. |
 | `@atelier/svelte` | Svelte 5 editor state and viewport action bindings. |
+
+## Host integration
+
+The [render studio guide](packages/render/README.md) covers the optional worker and Vite setup.
+Applications can also opt into two independent editor features.
+
+- Create a `LocalDocumentStore` per editing session with `guardWrites: true`. Load an existing draft before saving it and handle `DraftConflictError` by keeping local edits available for copying or reloading. A metadata refresh through `list()` leaves the guard intact. For an unopened draft, pass the revision returned by `list()` to `delete(id, revision)`. Use `scheduleInitial: false` when attaching autosave to a loaded document.
+- Call `fromSVG(svg, { unit: 'document', resolveGroups: true, preserveCurves: true })` to read physical dimensions and nested transforms into editable segments. Set `dpi` to match the source if it uses pixels. The default is 96. Use `cubicBounds` from `@atelier/geometry` for the extrema of a cubic span.
 
 ## Checks
 

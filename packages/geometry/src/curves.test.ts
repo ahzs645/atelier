@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   cubicAt,
+  cubicBounds,
   cubicLength,
   cubicTangentAt,
   flattenCubic,
@@ -35,5 +36,16 @@ describe("cubic curves", () => {
     expect(coarse[0]).toEqual(curve.p0);
     expect(coarse.at(-1)).toEqual(curve.p1);
     expect(fine.length).toBeGreaterThan(coarse.length);
+  });
+});
+
+describe("cubic bounds", () => {
+  it("includes extrema and ignores control points outside the curve", () => {
+    expect(cubicBounds(line)).toEqual({ minX: 0, maxX: 10, minY: 0, maxY: 0 });
+    const arch = { ...line, c0: { x: 0, y: 12 }, c1: { x: 10, y: 12 } };
+    expect(cubicBounds(arch)).toEqual({ minX: 0, maxX: 10, minY: 0, maxY: 9 });
+    const wave = cubicBounds({ ...arch, c1: { x: 10, y: -12 } });
+    expect(wave.minY).toBeCloseTo(-2 * Math.sqrt(3));
+    expect(wave.maxY).toBeCloseTo(2 * Math.sqrt(3));
   });
 });

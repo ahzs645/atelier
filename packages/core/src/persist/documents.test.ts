@@ -282,3 +282,70 @@ describe('LocalDocumentStore', () => {
     store.dispose();
   });
 });
+
+describe('guarded document sessions', () => {
+  const session = () => new LocalDocumentStore<TestDocument>({ guardWrites: true });
+  it('rejects a competing save even after refreshing the list, then permits an explicit reload', async () => {
+    const a = session(), b = session();
+    await a.save('doc', 'Carton', { value: 1 });
+    expect(await b.load('doc')).toEqual({ value: 1 });
+    await a.save('doc', 'Carton', { value: 2 });
+    expect((await b.list())[0].revision).toBeDefined();
+    await expect(b.save('doc', 'Carton', { value: 3 })).rejects.toMatchObject({ name: 'DraftConflictError' });
+    expect(await b.load('doc')).toEqual({ value: 2 });
+    await b.save('doc', 'Carton', { value: 4 });
+    expect(await a.load('doc')).toEqual({ value: 4 });
+  });
+
+  it('keeps the previous guard when a new revision cannot be decoded', async () => {
+    const a = session(), b = session();
+    await a.save('doc', 'Draft', { value: 0 });
+    await b.load('doc');
+    await a.save('doc', 'Draft', { value: 1 });
+    await expect(b.load('doc', () => { throw new Error('Unsupported file'); })).rejects.toThrow('Unsupported file');
+    await expect(b.save('doc', 'Draft', { value: 2 })).rejects.toMatchObject({ name: 'DraftConflictError' });
+    expect(await a.load('doc')).toEqual({ value: 1 });
+  });
+
+  it('publishes the saved metadata without exposing the snapshot', async () => {
+    const a = session();
+    await a.save('doc', 'Carton', { value: 0 });
+    const saved: unknown[] = [];
+    const binding = a.autosave('doc', () => ({ value: 1 }), {
+      debounceMs: 1, scheduleInitial: false, onSaved: metadata => saved.push(metadata),
+    });
+    await binding.flush();
+    binding.dispose();
+    expect(saved).toEqual(await a.list());
+    expect(saved[0]).not.toHaveProperty('snapshot');
+  });
+
+  it('prevents stale deletion and stale resurrection while allowing deletion from a current listing', async () => {
+    const a = session(), b = session();
+    const saved = await a.save('doc', 'First', { value: 1 });
+    await a.save('doc', 'First', { value: 2 });
+    await expect(b.delete('doc', saved.revision)).rejects.toMatchObject({ name: 'DraftConflictError' });
+    await b.delete('doc', (await b.list())[0].revision);
+    await expect(a.save('doc', 'First', { value: 3 })).rejects.toMatchObject({ name: 'DraftConflictError' });
+    expect(await b.list()).toEqual([]);
+    await a.save('copy', 'Independent', { value: 3 });
+    expect(await b.load('copy')).toEqual({ value: 3 });
+  });
+
+  it('opens legacy documents, serializes local writes and guards timer-driven snapshots', async () => {
+    const old = new LocalDocumentStore<TestDocument>();
+    await old.save('doc', 'Legacy', { value: 0 });
+    const a = session(), b = session();
+    await expect(a.save('doc', 'Legacy', { value: 1 })).rejects.toMatchObject({ name: 'DraftConflictError' });
+    await a.load('doc');
+    await b.load('doc');
+    const previous = (await b.list())[0];
+    const watcher = b.autosave('doc', () => ({ value: 4 }), { debounceMs: 0, scheduleInitial: false });
+    await new Promise(resolve => setTimeout(resolve, 1));
+    expect((await b.list())[0]).toEqual(previous);
+    await Promise.all([a.save('doc', 'Legacy', { value: 1 }), a.save('doc', 'Legacy', { value: 2 })]);
+    await expect(watcher.flush()).rejects.toMatchObject({ name: 'DraftConflictError' });
+    expect(await old.load('doc')).toEqual({ value: 2 });
+    watcher.dispose();
+  });
+});

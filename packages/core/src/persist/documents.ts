@@ -1,12 +1,19 @@
+import { createWriteQueue, DraftConflictError } from './revisions';
+
 export interface LocalDocumentStoreOptions {
   dbName?: string;
   version?: number;
+  /** Protect open documents against stale writes from other tabs. Use a
+   * separate store instance for each independently editable session. */
+  guardWrites?: boolean;
 }
 
 export interface LocalDocumentMetadata {
   id: string;
   name: string;
   updatedAt: string;
+  /** Opaque comparison token, also suitable for deleting a listed draft. */
+  revision?: string;
 }
 
 export interface LocalDocumentVersionMetadata {
@@ -26,6 +33,10 @@ export interface DocumentAutosave {
 
 export interface DocumentAutosaveOptions {
   debounceMs: number;
+  /** Set false when attaching to a document that is already saved. */
+  scheduleInitial?: boolean;
+  /** Update a document list from this write without rereading all snapshots. */
+  onSaved?: (metadata: LocalDocumentMetadata) => void;
 }
 
 interface StoredDocument<T> extends LocalDocumentMetadata {
@@ -34,6 +45,12 @@ interface StoredDocument<T> extends LocalDocumentMetadata {
 
 interface StoredDocumentVersion<T> extends LocalDocumentVersionMetadata {
   snapshot: T;
+}
+
+// Projects written before revision checks can be opened without a database
+// upgrade. The first guarded save replaces this token with a unique revision.
+function revisionOf(value: LocalDocumentMetadata): string {
+  return value.revision ?? 'legacy:' + value.updatedAt;
 }
 
 const DOCUMENTS_STORE = 'documents';
@@ -79,10 +96,53 @@ export class LocalDocumentStore<T> {
   readonly #version: number;
   #database: Promise<IDBDatabase> | null = null;
   #disposed = false;
+  readonly #guardWrites: boolean;
+  readonly #queue = createWriteQueue();
+  readonly #opened = new Map<string, LocalDocumentMetadata>();
 
   constructor(options: LocalDocumentStoreOptions = {}) {
     this.#dbName = options.dbName ?? 'atelier-documents';
     this.#version = options.version ?? 1;
+    this.#guardWrites = options.guardWrites ?? false;
+  }
+
+  /** Compare and change in the very same IndexedDB readwrite transaction.
+   * A read in a separate transaction would leave a race between two tabs. */
+  private async change(
+    id: string,
+    next: StoredDocument<T> | null,
+    expected?: string,
+  ): Promise<void> {
+    const database = await this.open();
+    const transaction = database.transaction(DOCUMENTS_STORE, 'readwrite');
+    const store = transaction.objectStore(DOCUMENTS_STORE);
+    const write = () => next ? store.put(next) : store.delete(id);
+    if (!this.#guardWrites) {
+      write();
+      await transactionDone(transaction);
+      return;
+    }
+    const previous = expected ?? this.#opened.get(id)?.revision;
+    const request = store.get(id) as IDBRequest<StoredDocument<T> | undefined>;
+    let conflict = false;
+    request.onsuccess = () => {
+      const current = request.result;
+      // Only a new save can create a missing record. A stale tab may never
+      // recreate a deleted draft or overwrite a draft it hasn't opened.
+      if (current ? revisionOf(current) !== previous : previous !== undefined || !next) {
+        conflict = true;
+        return;
+      }
+      write();
+    };
+    await transactionDone(transaction);
+    if (conflict) throw new DraftConflictError();
+    if (next) {
+      const { name, updatedAt, revision } = next;
+      this.#opened.set(id, { id, name, updatedAt, revision });
+    }
+    // Retain an acknowledged revision after deletion. Any delayed autosave
+    // for that editor still has to fail. New projects have fresh ids.
   }
 
   async save(
@@ -90,22 +150,28 @@ export class LocalDocumentStore<T> {
     name: string,
     snapshot: T,
   ): Promise<LocalDocumentMetadata> {
-    const database = await this.open();
-    const metadata: LocalDocumentMetadata = {
-      id,
-      name,
-      updatedAt: new Date().toISOString(),
+    const write = async () => {
+      const metadata: LocalDocumentMetadata = { id, name, updatedAt: new Date().toISOString() };
+      if (this.#guardWrites) metadata.revision = versionId();
+      await this.change(id, plain({ ...metadata, snapshot }));
+      return metadata;
     };
-    const record: StoredDocument<T> = plain({ ...metadata, snapshot });
-    const transaction = database.transaction(DOCUMENTS_STORE, 'readwrite');
-    transaction.objectStore(DOCUMENTS_STORE).put(record);
-    await transactionDone(transaction);
-    return metadata;
+    return this.#guardWrites ? this.#queue.enqueue(write) : write();
   }
 
-  async load(id: string): Promise<T | null> {
-    const record = await this.loadRecord(id);
-    return record?.snapshot ?? null;
+  /** A decoder can reject incompatible data before a guarded session
+   * acknowledges its revision. A failed reload must keep the old guard. */
+  async load(id: string, decode?: (snapshot: T) => T): Promise<T | null> {
+    const read = async () => {
+      const record = await this.loadRecord(id);
+      if (!record) return null;
+      const snapshot = decode ? decode(record.snapshot) : record.snapshot;
+      if (this.#guardWrites) {
+        this.#opened.set(id, { id, name: record.name, updatedAt: record.updatedAt, revision: revisionOf(record) });
+      }
+      return snapshot;
+    };
+    return this.#guardWrites ? this.#queue.enqueue(read) : read();
   }
 
   async list(): Promise<LocalDocumentMetadata[]> {
@@ -117,15 +183,17 @@ export class LocalDocumentStore<T> {
         .getAll() as IDBRequest<Array<StoredDocument<T>>>,
     );
     return records
-      .map(({ id, name, updatedAt }) => ({ id, name, updatedAt }))
+      .map(record => {
+        const { id, name, updatedAt } = record;
+        return this.#guardWrites ? { id, name, updatedAt, revision: revisionOf(record) } : { id, name, updatedAt };
+      })
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async delete(id: string): Promise<void> {
-    const database = await this.open();
-    const transaction = database.transaction(DOCUMENTS_STORE, 'readwrite');
-    transaction.objectStore(DOCUMENTS_STORE).delete(id);
-    await transactionDone(transaction);
+  /** For an unopened document, pass the revision the user saw in list(). */
+  async delete(id: string, expectedRevision?: string): Promise<void> {
+    const remove = () => this.change(id, null, expectedRevision);
+    return this.#guardWrites ? this.#queue.enqueue(remove) : remove();
   }
 
   async saveVersion(
@@ -186,7 +254,7 @@ export class LocalDocumentStore<T> {
   }
 
   /**
-   * Creates a debounced autosave and schedules its first save immediately.
+   * Creates a debounced autosave and by default schedules its first save immediately.
    * Call `schedule()` after later changes; `dispose()` cancels pending work.
    */
   autosave(
@@ -204,13 +272,15 @@ export class LocalDocumentStore<T> {
         clearTimeout(timer);
         timer = null;
       }
-      const existing = await this.loadRecord(documentId);
+      const existing = this.#guardWrites
+        ? this.#opened.get(documentId) : await this.loadRecord(documentId);
       if (disposed) return;
-      await this.save(
+      const metadata = await this.save(
         documentId,
         existing?.name ?? documentId,
         getSnapshot(),
       );
+      if (!disposed) options.onSaved?.(metadata);
     };
     const schedule = (): void => {
       if (disposed) return;
@@ -222,7 +292,7 @@ export class LocalDocumentStore<T> {
         });
       }, debounceMs);
     };
-    schedule();
+    if (options.scheduleInitial !== false) schedule();
     return {
       schedule,
       flush,

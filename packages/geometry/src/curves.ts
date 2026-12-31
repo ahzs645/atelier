@@ -1,5 +1,6 @@
+import { bounds } from "./polygon";
 import { dist, lerp } from "./vec2";
-import type { Polyline, Vec2 } from "./vec2";
+import type { Bounds2, Polyline, Vec2 } from "./vec2";
 
 export interface CubicSegment {
   p0: Vec2;
@@ -18,6 +19,34 @@ export function cubicAt(s: CubicSegment, t: number): Vec2 {
     x: w0 * s.p0.x + w1 * s.c0.x + w2 * s.c1.x + w3 * s.p1.x,
     y: w0 * s.p0.y + w1 * s.c0.y + w2 * s.c1.y + w3 * s.p1.y,
   };
+}
+
+/** Tight axis-aligned bounds including extrema between the anchors. */
+export function cubicBounds(segment: CubicSegment): Bounds2 {
+  const { p0, c0, c1, p1 } = segment;
+  const points = [p0, p1];
+  const include = (t: number) => {
+    if (t > 0 && t < 1) points.push(cubicAt(segment, t));
+  };
+  for (const axis of ["x", "y"] as const) {
+    // The derivative divided by three is a quadratic in t.
+    const first = c0[axis] - p0[axis];
+    const middle = c1[axis] - c0[axis];
+    const last = p1[axis] - c1[axis];
+    const a = first - 2 * middle + last;
+    const b = middle - first;
+    if (a === 0) {
+      if (b !== 0) include(-first / (2 * b));
+      continue;
+    }
+    const determinant = b * b - a * first;
+    if (determinant < 0) continue;
+    // Use the product of the roots to avoid cancellation near a straight segment.
+    const q = -b - (b >= 0 ? 1 : -1) * Math.sqrt(determinant);
+    include(q / a);
+    if (q !== 0) include(first / q);
+  }
+  return bounds(points);
 }
 
 /** Raw first derivative; callers can normalize it when they need a unit tangent. */

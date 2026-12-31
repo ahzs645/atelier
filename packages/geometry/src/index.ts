@@ -20,6 +20,7 @@ export type {
 
 export {
   cubicAt,
+  cubicBounds,
   cubicLength,
   cubicTangentAt,
   flattenCubic,
