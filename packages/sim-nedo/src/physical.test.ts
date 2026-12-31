@@ -87,6 +87,56 @@ describe("browser contact", () => {
     expect(() => limited.detect(Float32Array.from(separate.positionsM))).toThrow(/capacity/);
   });
 
+  it("preserves one-ring contacts, including neighbours inserted on an interpolated seam", () => {
+    // Both sheets fit inside the query radius. Only topology can exclude a pair.
+    const pair = preparePair();
+    const small = prepareDeformableSurface({
+      ...pair,
+      positionsM: pair.positionsM.map(value => value / 20),
+      restPositionsM: pair.restPositionsM.map(value => value / 20),
+      collision: { ...pair.collision, filterRings: 1 },
+    });
+    const { faces, edges } = prepareSurfacePotential(small);
+    const x = Float32Array.from(small.positionsM);
+    const all = prepareBrowserContact(small, faces, edges).detect(x).pairs;
+    // 16 opposite-sheet and four same-sheet vertex/triangle pairs. The
+    // two sets of five edges also give 25 cross-sheet and four internal pairs.
+    expect(all.filter(pair => pair.kind === "vt")).toHaveLength(20);
+    expect(all.filter(pair => pair.kind === "ee")).toHaveLength(29);
+    expect(all.some(pair => pair.seamNeighbor && pair.kind === "vt" &&
+      pair.ids[0] === 0 && pair.ids.includes(4) && pair.ids.includes(5))).toBe(true);
+    expect(all.some(pair => pair.seamNeighbor && pair.kind === "ee")).toBe(true);
+    const reference = prepareBrowserContact(small, faces, edges, 250_000, true);
+    expect(reference.detect(x).pairs).toEqual(all.filter(pair => !pair.seamNeighbor));
+    const two = prepareBrowserContact({ ...small, collision: { ...small.collision, filterRings: 2 } }, faces, edges);
+    expect(two.detect(x).pairs).toEqual(all.filter(pair =>
+      pair.ids.some(id => id < 4) && pair.ids.some(id => id >= 4),
+    ).map(({ ids, distanceM }) => expect.objectContaining({ ids, distanceM })));
+  });
+
+  it("recomputes the moving corners of a reused input buffer without changing an earlier snapshot", () => {
+    const surface = preparePair(.006, false);
+    const { faces, edges } = prepareSurfacePotential(surface);
+    const contact = prepareBrowserContact(surface, faces, edges);
+    const x = Float32Array.from(surface.positionsM);
+    const first = contact.detect(x);
+    expect(first.pairs.length).toBeGreaterThan(0);
+    const original = structuredClone(first);
+    const idle = contact.project(first, x, x);
+    expect(idle.snapshot).toBe(first);
+    expect(idle.positions).toEqual(x);
+
+    for (let i = 14; i < x.length; i += 3) x[i] += .1;
+    expect(contact.detect(x).pairs).toHaveLength(0);
+    expect(first).toEqual(original);
+    const target = first.positions.slice();
+    target[14] = -.006;
+    const result = contact.project(first, first.positions, target);
+    expect(result.positions[14]).toBeGreaterThan(0);
+    expect(result.positions[14]).toBeLessThan(first.positions[14]);
+    expect(first).toEqual(original);
+  });
+
   it("truncates a fast through-surface proposal in a near-parallel layer pair", () => {
     const surface = preparePair(.006, false);
     const { faces, edges } = prepareSurfacePotential(surface);

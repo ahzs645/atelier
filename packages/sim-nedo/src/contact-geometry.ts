@@ -27,12 +27,10 @@ export function boundsFor(positions: ArrayLike<number>, ids: readonly number[]):
 }
 
 export function boxDistanceSquared(a: Bounds, b: Bounds): number {
-  let total = 0;
-  for (let axis = 0; axis < 3; axis++) {
-    const gap = Math.max(a[axis] - b[axis + 3], b[axis] - a[axis + 3], 0);
-    total += gap * gap;
-  }
-  return total;
+  const dx = a[0] > b[3] ? a[0] - b[3] : b[0] > a[3] ? b[0] - a[3] : 0;
+  const dy = a[1] > b[4] ? a[1] - b[4] : b[1] > a[4] ? b[1] - a[4] : 0;
+  const dz = a[2] > b[5] ? a[2] - b[5] : b[2] > a[5] ? b[2] - a[5] : 0;
+  return dx * dx + dy * dy + dz * dz;
 }
 
 export function buildContactTree<T extends Primitive>(items: T[]): Node<T> | null {
@@ -107,7 +105,8 @@ export function edgeEdge(a: Vec3, b: Vec3, c: Vec3, d: Vec3): ClosestFeature {
 }
 
 export function closestFeature(positions: ArrayLike<number>, ids: readonly number[], kind: "vt" | "ee") {
-  const [a, b, c, d] = ids.map(id => read(positions, id));
+  const a = read(positions, ids[0]), b = read(positions, ids[1]);
+  const c = read(positions, ids[2]), d = read(positions, ids[3]);
   return kind === "vt" ? vertexTriangle(a, b, c, d) : edgeEdge(a, b, c, d);
 }
 
@@ -124,8 +123,8 @@ function lineTriangle(origin: Vec3, direction: Vec3, p: Vec3, q: Vec3, r: Vec3, 
 }
 
 export function edgeCrossesTriangle(positions: ArrayLike<number>, edge: readonly number[], face: readonly number[]): boolean {
-  const [a, b] = edge.map(id => read(positions, id));
-  const [p, q, r] = face.map(id => read(positions, id));
+  const a = read(positions, edge[0]), b = read(positions, edge[1]);
+  const p = read(positions, face[0]), q = read(positions, face[1]), r = read(positions, face[2]);
   const hit = lineTriangle(a, sub(b, a), p, q, r);
   return hit !== undefined && hit.t > 0 && hit.t < 1;
 }
