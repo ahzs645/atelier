@@ -59,6 +59,18 @@ export interface NedoBrowserOptions extends SolverContext {
   readonly verifyStep?: (boundaries: readonly Float32Array[], frame: number) => void | Promise<void>;
 }
 
+// A cached device can outlive many solvers. Its pending promise must never
+// capture a solver's closure, which includes its mesh and optimizer.
+const deviceLosses = new WeakMap<GPUDevice, { message?: string }>();
+function watchDeviceLoss(device: GPUDevice) {
+  const existing = deviceLosses.get(device);
+  if (existing) return existing;
+  const status: { message?: string } = {};
+  void device.lost.then(info => { status.message = info.message || info.reason; });
+  deviceLosses.set(device, status);
+  return status;
+}
+
 /** How often contact may refresh its pairs while a step moves to its starting point. */
 const PREDICTOR_PROJECTIONS = 8;
 
@@ -159,13 +171,12 @@ export async function createNedoBrowserSolver(
     optimizer.dispose();
     options.signal.throwIfAborted();
   }
-  let deviceLost: string | undefined;
-  void device?.lost.then(info => { deviceLost = info.message || info.reason; });
+  const loss = device && watchDeviceLoss(device);
 
   return {
     async step(displayTimeS) {
       if (disposed || busy) throw new Error("The NeDO solver is disposed or still stepping.");
-      if (deviceLost) throw new Error(`NeDO WebGPU device was lost (${deviceLost}).`);
+      if (loss?.message) throw new Error(`NeDO WebGPU device was lost (${loss.message}).`);
       if (!Number.isFinite(displayTimeS) || displayTimeS <= 0) throw new Error("Time advance must be positive.");
       const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
       signal.throwIfAborted();

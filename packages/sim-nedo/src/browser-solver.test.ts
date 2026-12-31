@@ -148,3 +148,29 @@ describe("optimizer history and components", () => {
     expect(Array.from(capped.lastUpdate)).toEqual([1, 0, 0]);
   });
 });
+
+it("shares one loss handler per device across disposed and active trials", async () => {
+  let lose!: (info: { message: string }) => void;
+  const lost = new Promise<{ message: string }>(resolve => { lose = resolve; });
+  const observe = vi.spyOn(lost, "then");
+  const device = { lost } as unknown as GPUDevice;
+  const job = pairJob(0);
+  const first = await solverFor(job, { device });
+  first.dispose();
+  const second = await solverFor(job, { device });
+  const third = await solverFor(job, { device });
+  const other = await solverFor(job);
+  try {
+    expect(observe).toHaveBeenCalledOnce();
+    lose({ message: "test reset" });
+    await Promise.resolve();
+    await expect(second.step(job.timestepS)).rejects.toThrow("test reset");
+    await expect(third.step(job.timestepS)).rejects.toThrow("test reset");
+    await other.step(job.timestepS);
+    expect(other.state().frame).toBe(1);
+  } finally {
+    second.dispose();
+    third.dispose();
+    other.dispose();
+  }
+});
