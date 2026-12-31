@@ -1,3 +1,5 @@
+import { watchConnection } from './connection';
+
 export interface LocalDocumentStoreOptions {
   dbName?: string;
   version?: number;
@@ -90,13 +92,13 @@ export class LocalDocumentStore<T> {
     name: string,
     snapshot: T,
   ): Promise<LocalDocumentMetadata> {
-    const database = await this.open();
     const metadata: LocalDocumentMetadata = {
       id,
       name,
       updatedAt: new Date().toISOString(),
     };
     const record: StoredDocument<T> = plain({ ...metadata, snapshot });
+    const database = await this.open();
     const transaction = database.transaction(DOCUMENTS_STORE, 'readwrite');
     transaction.objectStore(DOCUMENTS_STORE).put(record);
     await transactionDone(transaction);
@@ -133,7 +135,6 @@ export class LocalDocumentStore<T> {
     name: string,
     snapshot: T,
   ): Promise<LocalDocumentVersionMetadata> {
-    const database = await this.open();
     const metadata: LocalDocumentVersionMetadata = {
       id: versionId(),
       documentId,
@@ -141,6 +142,7 @@ export class LocalDocumentStore<T> {
       savedAt: new Date().toISOString(),
     };
     const record: StoredDocumentVersion<T> = plain({ ...metadata, snapshot });
+    const database = await this.open();
     const transaction = database.transaction(VERSIONS_STORE, 'readwrite');
     transaction.objectStore(VERSIONS_STORE).put(record);
     await transactionDone(transaction);
@@ -204,13 +206,33 @@ export class LocalDocumentStore<T> {
         clearTimeout(timer);
         timer = null;
       }
-      const existing = await this.loadRecord(documentId);
+      const record: StoredDocument<T> = plain({
+        id: documentId,
+        name: documentId,
+        updatedAt: new Date().toISOString(),
+        snapshot: getSnapshot(),
+      });
+      const database = await this.open();
       if (disposed) return;
-      await this.save(
-        documentId,
-        existing?.name ?? documentId,
-        getSnapshot(),
-      );
+      // Read the name and write the snapshot in the same transaction. A
+      // subsequent rename or delete must never be undone by a delayed read.
+      const transaction = database.transaction(DOCUMENTS_STORE, 'readwrite');
+      const store = transaction.objectStore(DOCUMENTS_STORE);
+      const existing = store.get(documentId) as IDBRequest<StoredDocument<T> | undefined>;
+      let writeError: unknown;
+      existing.onsuccess = () => {
+        if (disposed) return;
+        record.name = existing.result?.name ?? documentId;
+        try {
+          store.put(record);
+        } catch (error) {
+          writeError = error;
+          transaction.abort();
+        }
+      };
+      await transactionDone(transaction).catch((error: unknown) => {
+        throw writeError ?? error;
+      });
     };
     const schedule = (): void => {
       if (disposed) return;
@@ -268,7 +290,7 @@ export class LocalDocumentStore<T> {
     }
     if (this.#database) return this.#database;
 
-    this.#database = new Promise<IDBDatabase>((resolve, reject) => {
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
       let blocked = false;
       const request = indexedDB.open(this.#dbName, this.#version);
       request.onupgradeneeded = () => {
@@ -291,7 +313,6 @@ export class LocalDocumentStore<T> {
           if (this.#disposed) reject(new Error('Document store disposed'));
           return;
         }
-        request.result.onversionchange = () => request.result.close();
         resolve(request.result);
       };
       request.onerror = () =>
@@ -301,6 +322,10 @@ export class LocalDocumentStore<T> {
         reject(new Error('IndexedDB open blocked'));
       };
     });
-    return this.#database;
+    this.#database = opening;
+    watchConnection(opening, () => {
+      if (this.#database === opening) this.#database = null;
+    });
+    return opening;
   }
 }

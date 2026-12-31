@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LocalDocumentStore } from './index';
+import { createDoc } from '../doc';
+import { IndexedDbHistoryPersistence, LocalDocumentStore } from './index';
 
 interface StoreState {
   keyPath: string;
@@ -27,6 +28,10 @@ class MemoryTransaction {
   #pending = 0;
 
   constructor(readonly stores: Map<string, StoreState>) {}
+
+  abort(): void {
+    this.onabort?.(new Event('abort'));
+  }
 
   objectStore(name: string): IDBObjectStore {
     const state = this.stores.get(name);
@@ -187,10 +192,118 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
+describe.each(['documents', 'history'])('%s connections', kind => {
+  const createStore = () => kind === 'history'
+    ? new IndexedDbHistoryPersistence()
+    : new LocalDocumentStore<TestDocument>();
+
+  it('can retry after a blocked open and closes its late connection', async () => {
+    const blocked = new MemoryOpenRequest();
+    const open = vi.spyOn(indexedDB, 'open')
+      .mockReturnValueOnce(blocked as unknown as IDBOpenDBRequest);
+    const store = createStore();
+    const loading = store.load('doc-1');
+    blocked.onblocked?.(new Event('blocked'));
+    await expect(loading).rejects.toThrow('blocked');
+    expect(await store.load('doc-1')).toBeNull();
+    const stale = new MemoryDatabase();
+    const close = vi.spyOn(stale, 'close');
+    blocked.succeed(stale as unknown as IDBDatabase);
+    expect(close).toHaveBeenCalledOnce();
+    expect(await store.load('doc-1')).toBeNull();
+    expect(open).toHaveBeenCalledTimes(2);
+    store.dispose();
+  });
+
+  it.each(['versionchange', 'close'])('reopens after %s', async event => {
+    const open = vi.spyOn(indexedDB, 'open');
+    const store = createStore();
+    await store.load('doc-1');
+    const database = (open.mock.results[0].value as IDBOpenDBRequest).result;
+    const close = vi.spyOn(database, 'close');
+    if (event === 'versionchange') {
+      database.onversionchange?.(new Event(event) as IDBVersionChangeEvent);
+      expect(close).toHaveBeenCalledOnce();
+    } else {
+      database.onclose?.(new Event(event));
+    }
+    expect(await store.load('doc-1')).toBeNull();
+    expect(open).toHaveBeenCalledTimes(2);
+    store.dispose();
+  });
+});
+
+it('captures history entries before another edit while opening', async () => {
+  const store = new IndexedDbHistoryPersistence<TestDocument>();
+  const doc = createDoc({ value: 1 }, { id: 'doc-1' });
+  const saving = store.save('doc-1', [{ doc, label: 'Move', at: 1 }], []);
+  doc.content.value = 2;
+  await saving;
+  expect((await store.load('doc-1'))?.undo[0].doc.content).toEqual({ value: 1 });
+  store.dispose();
+});
+
 describe('LocalDocumentStore', () => {
+  it('reports a failed flush and allows a retry', async () => {
+    const store = new LocalDocumentStore<TestDocument>();
+    await store.save('doc-1', 'Before', { value: 1 });
+    const autosave = store.autosave('doc-1', () => ({ value: 2 }), { debounceMs: 1000 });
+    vi.spyOn(MemoryObjectStore.prototype, 'put').mockImplementationOnce(() => {
+      throw new DOMException('Storage full', 'QuotaExceededError');
+    });
+    await expect(autosave.flush()).rejects.toThrow('Storage full');
+    expect(await store.load('doc-1')).toEqual({ value: 1 });
+    await autosave.flush();
+    expect(await store.load('doc-1')).toEqual({ value: 2 });
+    autosave.dispose();
+    store.dispose();
+  });
+
+  it('captures a document and its named version before another edit', async () => {
+    const store = new LocalDocumentStore<TestDocument>();
+    const snapshot = { value: 1 };
+    const saving = store.save('doc-1', 'First', snapshot);
+    const version = store.saveVersion('doc-1', 'Before edit', snapshot);
+    snapshot.value = 2;
+    await saving;
+    const { id } = await version;
+    expect(await store.load('doc-1')).toEqual({ value: 1 });
+    expect(await store.loadVersion(id)).toEqual({ value: 1 });
+    store.dispose();
+  });
+
+  it('takes the snapshot at flush even if the document changes during open', async () => {
+    const store = new LocalDocumentStore<TestDocument>();
+    const snapshot = { value: 1 };
+    const autosave = store.autosave('doc-1', () => snapshot, { debounceMs: 1000 });
+    const saving = autosave.flush();
+    snapshot.value = 2;
+    await saving;
+    expect(await store.load('doc-1')).toEqual({ value: 1 });
+    autosave.dispose();
+    store.dispose();
+  });
+
+  it.each(['save', 'delete'])('keeps a later explicit %s during autosave', async action => {
+    const store = new LocalDocumentStore<TestDocument>();
+    await store.save('doc-1', 'First', { value: 1 });
+    const autosave = store.autosave('doc-1', () => ({ value: 2 }), { debounceMs: 1000 });
+    const saving = autosave.flush();
+    // Let the autosave transaction start but leave its name lookup pending.
+    await Promise.resolve();
+    if (action === 'save') await store.save('doc-1', 'Renamed', { value: 3 });
+    else await store.delete('doc-1');
+    await saving;
+    expect(await store.load('doc-1')).toEqual(action === 'save' ? { value: 3 } : null);
+    if (action === 'save') expect(await store.list()).toMatchObject([{ name: 'Renamed' }]);
+    autosave.dispose();
+    store.dispose();
+  });
+
   it('saves, lists, loads, and deletes documents', async () => {
     const store = new LocalDocumentStore<TestDocument>({
       dbName: 'documents-crud',

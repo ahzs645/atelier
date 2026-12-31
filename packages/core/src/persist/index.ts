@@ -21,17 +21,8 @@ export function persisted<T>(key: string, initial: T): Persisted<T> {
   const subscribers = new Set<(value: T) => void>();
   let disposed = false;
 
-  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-    try {
-      const raw = localStorage.getItem(key);
-      if (raw !== null) value = JSON.parse(raw) as T;
-    } catch {
-      // Storage can be unavailable even when the global exists.
-    }
-  }
-
   const save = (next: T): void => {
-    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+    if (typeof window === 'undefined') return;
     try {
       localStorage.setItem(key, JSON.stringify(next));
     } catch {
@@ -39,7 +30,15 @@ export function persisted<T>(key: string, initial: T): Persisted<T> {
     }
   };
 
-  save(value);
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) save(initial);
+      else value = JSON.parse(raw) as T;
+    } catch {
+      // Keep the in-memory default. A failed read must not overwrite stored data.
+    }
+  }
 
   return {
     get: () => value,

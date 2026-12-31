@@ -1,7 +1,48 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { IndexedDbHistoryPersistence, persisted } from './index';
 
 describe('persisted', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('works in memory if the browser denies access to the storage getter', () => {
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('localStorage', undefined);
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() { throw new DOMException('Denied', 'SecurityError'); },
+    });
+    const value = persisted('setting', 1);
+    value.set(2);
+    expect(value.get()).toBe(2);
+    value.dispose();
+  });
+
+  it('does not overwrite saved data after a failed read', () => {
+    const setItem = vi.fn();
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('localStorage', {
+      getItem: () => { throw new Error('temporary read failure'); },
+      setItem,
+    });
+    const value = persisted('setting', 1);
+    expect(setItem).not.toHaveBeenCalled();
+    value.set(2);
+    expect(setItem).toHaveBeenCalledWith('setting', '2');
+    value.dispose();
+  });
+
+  it('only writes initial values for missing keys', () => {
+    const setItem = vi.fn();
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => key === 'saved' ? '3' : null,
+      setItem,
+    });
+    expect(persisted('saved', 1).get()).toBe(3);
+    expect(persisted('missing', 2).get()).toBe(2);
+    expect(setItem.mock.calls).toEqual([['missing', '2']]);
+  });
+
   it('acts as a framework-free store when localStorage is unavailable', () => {
     const value = persisted('test.setting', 1);
     const seen: number[] = [];
