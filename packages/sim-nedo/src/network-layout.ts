@@ -15,8 +15,12 @@ const PARAMETER_LAYOUT = [
   ["SCALE_OUT", 3 * 96, 3],
 ] as const;
 
+type Layer = typeof PARAMETER_LAYOUT[number][0];
+export type Parameters = { weight: number; bias: number };
+export const layers = {} as Record<Layer, Parameters>;
 let offset = 0;
 export const networkWeightOffsets = PARAMETER_LAYOUT.map(([name, weights, biases]) => {
+  layers[name] = { weight: offset, bias: offset + weights };
   const declarations = `const ${name}_W = ${offset}u; const ${name}_B = ${offset + weights}u;`;
   offset += weights + biases;
   return declarations;

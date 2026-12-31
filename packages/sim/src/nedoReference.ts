@@ -75,15 +75,20 @@ function validateOptions(job: NedoReferenceJob): void {
 
 export async function readNedoReferenceResult(
   json: string, exportedJob: string, requireTrace = true,
+  options: { acceptPreviousRelease?: boolean } = {},
 ): Promise<NedoReferenceResult> {
   const job: NedoReferenceJob = JSON.parse(exportedJob);
   const result: NedoReferenceResult = JSON.parse(json);
   validateOptions(job);
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(exportedJob));
   const sha = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  // Opt in only for applications that accepted files from this earlier
+  // release. It shipped a single checkpoint. Enforce all other checks below.
+  const previous = options.acceptPreviousRelease && result?.upstreamCommit === "d8584335350e9171096d852378e55f47f60b82b8"
+    && result.checkpointSha256 === NEDO_CHECKPOINTS["2026-12-05"];
   if (result?.format !== "atelier.nedo-reference-result" || result.version !== 1 ||
       (result.backend !== "nedo-cuda" && result.backend !== "nedo-cpu-probe") ||
-      result.upstreamCommit !== NEDO_REFERENCE_COMMIT ||
+      (!previous && result.upstreamCommit !== NEDO_REFERENCE_COMMIT) ||
       !Object.values<string>(NEDO_CHECKPOINTS).includes(result.checkpointSha256)) {
     throw new Error("Unrecognized NeDO reference result or checkpoint.");
   }

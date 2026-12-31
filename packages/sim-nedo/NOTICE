@@ -10,7 +10,7 @@ The code is Apache-2.0, the weights are not: the NeDO authors say they
 "should be treated as non-commercial / research-only"
 (https://github.com/zhojyu/nedo/issues/3), because of the motions they were
 trained on. Ask the authors before you use them in something you sell.
-The WebGPU network, step and surface energy implementations adapt
+The WebGPU and CPU networks, step and surface energy implementations adapt
 nedo/nn/network.py, nedo/solver/solver.py and nedo/energy/kernels.py from the Apache-2.0 release. The original repository
 and license are available at the URL above.
 

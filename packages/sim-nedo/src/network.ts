@@ -111,6 +111,32 @@ function graphFor(triangles: ArrayLike<number>, pinMask: ArrayLike<number>, comp
   return { packed, pins: pointers.length + neighbors };
 }
 
+/** Share validation and the exact neighbor order between implementations. */
+export function prepareNedoGraph(
+  weights: Float32Array, triangles: ArrayLike<number>, pinMask: ArrayLike<number>, components: ArrayLike<number>,
+) {
+  validateWeights(weights);
+  const count = pinMask.length;
+  if (count < 3 || Array.from(pinMask).some(pin => pin !== 0 && pin !== 1)) throw new Error("Invalid NeDO pin mask.");
+  const labels = new Set(Array.from(components));
+  if (components.length !== count || ![...labels].every(label => Number.isInteger(label) && label >= 0 && label < labels.size)) {
+    throw new Error("NeDO component labels must cover every vertex and count from zero.");
+  }
+  const pins = Uint8Array.from(pinMask);
+  const { packed, pins: pinOffset } = graphFor(triangles, pins, components, labels.size);
+  return { packed, pinOffset, pins, count, componentCount: labels.size };
+}
+
+export function validateNedoHistory(
+  gradient: Float32Array, history: NedoOptimizerHistory, coordinates: number, components: number,
+) {
+  if ([gradient, history.lastGradient, history.lastUpdate].some(values =>
+    values.length !== coordinates || !values.every(Number.isFinite)) ||
+    history.logScale.length !== 3 * components || !history.logScale.every(Number.isFinite)) {
+    throw new Error("Invalid NeDO gradient or optimizer history.");
+  }
+}
+
 /**
  * `components` labels every vertex, counting from zero, with the part of the mesh
  * whose gradient size and step scale it shares. By default the whole mesh shares one.
@@ -122,17 +148,8 @@ export async function createNedoOptimizer(
   pinMask: ArrayLike<number>,
   components: ArrayLike<number> = new Uint32Array(pinMask.length),
 ): Promise<NedoOptimizer> {
-  validateWeights(weights);
-  const count = pinMask.length;
-  const pins = Uint8Array.from(pinMask);
-  if (count < 3 || Array.from(pinMask).some(pin => pin !== 0 && pin !== 1)) throw new Error("Invalid NeDO pin mask.");
-  if (count > device.limits.maxComputeWorkgroupsPerDimension) throw new Error("NeDO mesh exceeds the WebGPU dispatch limit.");
-  const labels = new Set(Array.from(components));
-  if (components.length !== count || ![...labels].every(label => Number.isInteger(label) && label >= 0 && label < labels.size)) {
-    throw new Error("NeDO component labels must cover every vertex and count from zero.");
-  }
-  const componentCount = labels.size;
-  const { packed: packedGraph, pins: pinOffset } = graphFor(triangles, pins, components, componentCount);
+  if (pinMask.length > device.limits.maxComputeWorkgroupsPerDimension) throw new Error("NeDO mesh exceeds the WebGPU dispatch limit.");
+  const { count, pins, componentCount, packed: packedGraph, pinOffset } = prepareNedoGraph(weights, triangles, pinMask, components);
   const coordinates = count * 3;
   const input = new Float32Array(coordinates * 3 + 3 * componentCount);
   const hiddenBytes = count * 96 * 2 * Float32Array.BYTES_PER_ELEMENT;
@@ -184,11 +201,7 @@ export async function createNedoOptimizer(
       async predict(gradient, history, signal) {
         signal?.throwIfAborted();
         if (disposed || busy) throw new Error("The NeDO optimizer is disposed or busy.");
-        if ([gradient, history.lastGradient, history.lastUpdate].some(values =>
-          values.length !== coordinates || !values.every(Number.isFinite)) ||
-          history.logScale.length !== 3 * componentCount || !history.logScale.every(Number.isFinite)) {
-          throw new Error("Invalid NeDO gradient or optimizer history.");
-        }
+        validateNedoHistory(gradient, history, coordinates, componentCount);
         busy = true;
         try {
           input.set(gradient);

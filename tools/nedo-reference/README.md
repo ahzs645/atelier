@@ -9,24 +9,40 @@ and offset seam anchors.
 
 ## Application entry points
 
-**Run WebGPU trial** solves locally in a WebGPU-capable browser, including on
-macOS. The optional Python/CUDA benchmark below requires Linux and an NVIDIA GPU.
+The CPU and WebGPU trials run locally. The optional Python/CUDA benchmark
+requires Linux and an NVIDIA GPU. Both browser paths use the same checkpoint
+weights, which the authors designate for non-commercial or research use.
+See [NOTICE](../../packages/sim-nedo/NOTICE) before distributing a product.
 
 - **Seamer Studio** — open the 3D view and **Simulation controls → NeDO**. Run
   the WebGPU trial from the arranged panels. An accepted trial is displayed in
   the viewport after Seamer checks the predictor and every optimizer interval.
   Export and import are available for offline comparisons.
 - **Knitterer** — open **Garment studio → Reference templates**, load a template,
-  and choose **NeDO WebGPU**. The trial uses the template's
+  and choose **Cloth simulation → Experimental (NeDO)**. Choose **Run CPU trial**
+  or **Run WebGPU trial**. The trial uses the template's
   original seed, optional upper-edge support and current wearer. The worker reports
   the reference-cloth strain and contact audit, plus NeDO energy and residual.
 - **LeatherCad** — open **3D Preview → Assembled**. **Export coupled surface**
-  downloads the common assembly mesh. **Run coupled WebGPU trial** solves the
-  visible panels together. Moving a panel or changing sewing progress invalidates
+  downloads the common assembly mesh. Choose **Run coupled CPU trial** or **Run coupled
+  WebGPU trial** to solve the visible panels together. Moving a panel or changing sewing progress invalidates
   the assembly solve. Panel coordinates and local thickness map back to the preview
   meshes.
 
-Browser trials use the released FP32 neural optimizer in WebGPU. The physical
+`runNedoTrial(job, { execution, signal, onProgress })` is shared by Knitterer and
+Leather CAD. Run it in a dedicated worker. Each completed physical step reports
+its index and total. It returns the final state and preceding positions for an
+application-specific audit, then disposes solver resources. Terminating the
+worker interrupts a busy CPU trial even between asynchronous task boundaries.
+`execution` is `cpu`, `webgpu` or `auto`. An explicit choice stays strict. Automatic
+selection defaults to CPU if a WebGPU device is unavailable. The lower-level
+`createNedoBrowserSolver` keeps its original WebGPU default for existing callers.
+
+The FP32 optimizer can run on WebGPU or the CPU. The CPU implementation
+uses WebAssembly SIMD for the dense layers where available and a scalar
+JavaScript fallback under a strict content security policy or without SIMD.
+Regenerate the embedded kernel with `wat2wasm` (WABT 1.0.39) on the path and
+`node tools/nedo-reference/pack-dense.mjs`. The physical
 forces, body queries, collision candidate search and division-plane truncation
 run on the CPU. Closed colliders use mesh containment for signed clearance, and
 open colliders use their oriented faces. Tests use a 1/300 s physical timestep
@@ -120,12 +136,21 @@ the outputs `authored-hanging-patch.result.json` and
 `authored-sewn-pair.result.json`. Set `NEDO_CHECK_RESULTS=1` to exercise the
 application's replay gate on those files.
 
+Run `pnpm exec vitest run packages/sim-nedo/src/cpu-network.test.ts` to check
+the browser CPU optimizer against both PyTorch checkpoint fixtures and all
+six 30-step trajectories. The test also checks scalar fallback, cancellation,
+reset and offline import compatibility. Knitterer explicitly permits legacy
+results from upstream `d858433` with its original checkpoint. Current job,
+trajectory and finite-value checks still apply.
+
 The application browser tests run the actual trial controls and check that the
 apps publish a result. From Seamer Studio, run
 `pnpm run test:e2e:webgpu e2e/nedo-webgpu.spec.ts`. For Knitterer, start the app
 with `npm run dev`, then run `npm run test:reference-templates:webgpu` in a second
 terminal. Both tests use WebGPU. Their browser launchers select Metal on macOS
-and SwiftShader in Linux headless tests.
+and SwiftShader in Linux headless tests. Knitterer's CPU trial is covered by
+`node test/browser/reference-templates-cpu.test.mjs` and Leather CAD's by
+`pnpm exec playwright test e2e/coupled-cpu.spec.ts`.
 
 The CUDA benchmark still needs a run on NVIDIA hardware. Moving avatars and live
 manipulation, staged assembly, calibrated leather and knit properties, native knit

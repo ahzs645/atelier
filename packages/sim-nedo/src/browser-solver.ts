@@ -2,14 +2,16 @@
 import type { SolverContext, SolverHandle } from "@atelier/sim";
 import { createNedoReferenceJob, type NedoReferenceJob } from "@atelier/sim/nedo-reference";
 import { requestDevice, webgpuUnavailableReason } from "@atelier/sim";
+import { createNedoCpuOptimizer } from "./cpu-network";
 import { surfaceComponents } from "./components";
 import { prepareBrowserContact } from "./contact";
 import { acceptNedoProposal, createNedoOptimizer, initialNedoHistory, loadNedoWeights, type NedoCheckpoint } from "./network";
 import { prepareSurfacePotential } from "./physical";
 import { clamp, length, read, scale, sub, type Vec3 } from "./vector";
 
+export type NedoExecution = "auto" | "cpu" | "webgpu";
 export interface NedoBrowserState {
-  readonly backend: "nedo-webgpu-prototype";
+  readonly backend: "nedo-webgpu-prototype" | "nedo-cpu";
   readonly frame: number;
   readonly simulatedTimeS: number;
   readonly positionsM: Float32Array;
@@ -28,6 +30,8 @@ export interface NedoBrowserState {
 export type NedoInitialization = "inertial" | "adaptive" | "gravity";
 
 export interface NedoBrowserOptions extends SolverContext {
+  /** Existing WebGPU callers stay strict. "auto" uses CPU when no device is available. */
+  readonly execution?: NedoExecution;
   readonly maxContactPairs?: number;
   /** Defaults to `adaptive`. Without gravity all three start alike. */
   readonly initialization?: NedoInitialization;
@@ -56,12 +60,15 @@ const totalEnergy = (energyJ: Readonly<Record<string, number>>): number =>
   Object.values(energyJ).reduce((sum, energy) => sum + energy, 0);
 
 /**
- * FP32 WebGPU network with CPU stock energy and contact kernels.
+ * Run either FP32 network with the same CPU energy, seam and contact kernels.
  * The handle publishes complete, accepted physical steps with synchronous readback.
  */
 export async function createNedoBrowserSolver(
   input: NedoReferenceJob, options: NedoBrowserOptions = {},
 ): Promise<SolverHandle<NedoBrowserState>> {
+  options.signal?.throwIfAborted();
+  const execution = options.execution ?? "webgpu";
+  if (!["cpu", "webgpu", "auto"].includes(execution)) throw new Error("Unknown NeDO backend.");
   const job = createNedoReferenceJob(structuredClone(input.surface), input);
   const { surface, timestepS: dt, gravityMPerS2: gravity, dampingPerS, iterations } = job;
   const potential = prepareSurfacePotential(surface);
@@ -113,7 +120,7 @@ export async function createNedoBrowserSolver(
     }
     const vertexTriangle = pairs.filter(pair => pair.kind === "vt").length;
     return {
-      backend: "nedo-webgpu-prototype", positionsM, frame, simulatedTimeS: frame * dt, energyJ,
+      backend, positionsM, frame, simulatedTimeS: frame * dt, energyJ,
       freeVertexGradientRmsN, maxActiveSeamGapM: maxGap, minBodyClearanceM: contact.minBodyClearance(positionsM),
       candidatePairs: { vertexTriangle, edgeEdge: pairs.length - vertexTriangle },
     };
@@ -122,20 +129,26 @@ export async function createNedoBrowserSolver(
     contacts: typeof snapshot, planes: ReturnType<typeof contact.bodyPlanes>) =>
     contact.evaluate(potential.evaluate(positions, inertial, dt, gravity),
       contacts, positions, previous, planes, potential.friction, dt);
+  options.signal?.throwIfAborted();
+  const device = execution === "cpu" ? null : options.device ?? await requestDevice();
+  options.signal?.throwIfAborted();
+  if (!device && execution === "webgpu") throw new Error(webgpuUnavailableReason() ?? "WebGPU is unavailable.");
+  const backend = device ? "nedo-webgpu-prototype" : "nedo-cpu";
   const initialState = diagnostics(initial, 0, evaluate(initial, initial, initial, snapshot, contact.bodyPlanes(initial)), snapshot.pairs);
   let published = initialState;
 
   options.signal?.throwIfAborted();
-  const device = options.device ?? await requestDevice();
-  if (!device) throw new Error(webgpuUnavailableReason() ?? "WebGPU is unavailable.");
-  const optimizer = await createNedoOptimizer(device,
-    options.weights ?? await loadNedoWeights(options.signal, options.checkpoint), surface.triangles, surface.pinMask, components);
+  const weights = options.weights ?? await loadNedoWeights(options.signal, options.checkpoint);
+  options.signal?.throwIfAborted();
+  const optimizer = device
+    ? await createNedoOptimizer(device, weights, surface.triangles, surface.pinMask, components)
+    : createNedoCpuOptimizer(weights, surface.triangles, surface.pinMask, components);
   if (options.signal?.aborted) {
     optimizer.dispose();
     options.signal.throwIfAborted();
   }
   let deviceLost: string | undefined;
-  void device.lost.then(info => { deviceLost = info.message || info.reason; });
+  void device?.lost.then(info => { deviceLost = info.message || info.reason; });
 
   return {
     async step(displayTimeS) {
