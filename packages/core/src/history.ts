@@ -1,4 +1,5 @@
 import type { Doc, Id } from './doc';
+import { createWriteQueue } from './persist/revisions';
 
 export interface HistoryEntry<T> {
   doc: Doc<T>;
@@ -44,9 +45,10 @@ export class History<T> {
   #redo: Array<HistoryEntry<T>> = [];
   #docId: Id | null = null;
   #persistTimer: ReturnType<typeof setTimeout> | null = null;
-  #restoring = false;
+  readonly #writes = new Map<Id, { queue: ReturnType<typeof createWriteQueue>; count: number }>();
+  #revision = 0;
   #disposed = false;
-  #lastPushLabel = '';
+  #lastPushLabel: string | null = null;
   #lastPushAt = 0;
 
   constructor(opts: HistoryOptions = {}) {
@@ -68,13 +70,7 @@ export class History<T> {
     this.#lastPushLabel = label;
     this.#lastPushAt = now;
 
-    if (coalesce) {
-      if (this.#redo.length > 0) {
-        this.#redo = [];
-        this.schedulePersist();
-      }
-      return;
-    }
+    if (coalesce) return;
 
     this.#undo.push({ doc, label, at: now });
     this.#redo = [];
@@ -85,6 +81,7 @@ export class History<T> {
   undo(current: Doc<T>): Doc<T> | null {
     const entry = this.#undo.pop();
     if (!entry) return null;
+    this.#lastPushLabel = null;
     this.#redo.push({
       doc: current,
       label: entry.label,
@@ -97,6 +94,7 @@ export class History<T> {
   redo(current: Doc<T>): Doc<T> | null {
     const entry = this.#redo.pop();
     if (!entry) return null;
+    this.#lastPushLabel = null;
     this.#undo.push({
       doc: current,
       label: entry.label,
@@ -120,35 +118,49 @@ export class History<T> {
   }
 
   reset(): void {
+    this.#lastPushLabel = null;
     this.#undo = [];
     this.#redo = [];
     this.schedulePersist();
   }
 
   async bind(docId: Id): Promise<boolean> {
+    if (this.#disposed) return false;
+    // Capture the previous document's debounced save before changing either stack.
+    this.persistPending();
+    if (this.#docId !== null && this.#docId !== docId) {
+      this.#undo = [];
+      this.#redo = [];
+    }
+    this.#lastPushLabel = null;
     this.#docId = docId;
-    if (!this.#persist || this.#disposed) return false;
+    const revision = ++this.#revision;
+    if (!this.#persist || this.#limit === 0) return false;
+    const current = () => !this.#disposed && this.#revision === revision;
 
     try {
+      const pending = this.#writes.get(docId);
+      if (pending) {
+        await pending.queue.idle();
+        if (!current()) return false;
+      }
       const record = await this.#persist.load(docId);
-      if (!record || (record.undo.length === 0 && record.redo.length === 0)) return false;
+      if (!current() || !record || (record.undo.length === 0 && record.redo.length === 0)) {
+        return false;
+      }
 
-      this.#restoring = true;
       this.#undo = (record.undo as Array<HistoryEntry<T>>).slice(-this.#limit);
       this.#redo = (record.redo as Array<HistoryEntry<T>>).slice(-this.#limit);
-      this.#restoring = false;
-      this.schedulePersist();
       return true;
     } catch (error) {
-      this.#restoring = false;
-      this.reportError('Failed to restore history', error);
+      if (current()) this.reportError('Failed to restore history', error);
       return false;
     }
   }
 
   dispose(): void {
     this.#disposed = true;
-    if (this.#persistTimer) {
+    if (this.#persistTimer !== null) {
       clearTimeout(this.#persistTimer);
       this.#persistTimer = null;
     }
@@ -159,25 +171,33 @@ export class History<T> {
   }
 
   private schedulePersist(): void {
-    if (
-      this.#restoring ||
-      this.#disposed ||
-      !this.#docId ||
-      !this.#persist
-    ) {
-      return;
-    }
-    if (this.#persistTimer) clearTimeout(this.#persistTimer);
+    // A local mutation supersedes even a restore that started before this debounce.
+    this.#revision++;
+    if (this.#disposed || this.#docId === null || !this.#persist) return;
+    if (this.#persistTimer !== null) clearTimeout(this.#persistTimer);
+    this.#persistTimer = setTimeout(() => this.persistPending(), PERSIST_DEBOUNCE_MS);
+  }
 
+  private persistPending(): void {
+    if (this.#persistTimer === null) return;
+    clearTimeout(this.#persistTimer);
+    this.#persistTimer = null;
+
+    const persist = this.#persist;
     const docId = this.#docId;
-    this.#persistTimer = setTimeout(() => {
-      this.#persistTimer = null;
-      const undo: Array<HistoryEntry<unknown>> = this.#undo.slice(-this.#persistLimit);
-      const redo: Array<HistoryEntry<unknown>> = this.#redo.slice(-this.#persistLimit);
-      void this.#persist?.save(docId, undo, redo).catch((error: unknown) => {
-        this.reportError('Failed to persist history', error);
+    if (!persist || docId === null) return;
+    const undo = this.#persistLimit === 0 ? [] : this.#undo.slice(-this.#persistLimit);
+    const redo = this.#persistLimit === 0 ? [] : this.#redo.slice(-this.#persistLimit);
+
+    // A slow write must not overwrite a newer one or delay opening another document.
+    const pending = this.#writes.get(docId) ?? { queue: createWriteQueue(), count: 0 };
+    this.#writes.set(docId, pending);
+    pending.count++;
+    void pending.queue.enqueue(() => persist.save(docId, undo, redo))
+      .catch((error: unknown) => this.reportError('Failed to persist history', error))
+      .finally(() => {
+        if (--pending.count === 0) this.#writes.delete(docId);
       });
-    }, PERSIST_DEBOUNCE_MS);
   }
 
   private reportError(message: string, error: unknown): void {
