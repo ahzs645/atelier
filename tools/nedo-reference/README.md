@@ -20,8 +20,10 @@ See [NOTICE](../../packages/sim-nedo/NOTICE) before distributing a product.
   Export and import are available for offline comparisons.
 - **Knitterer** — open **Garment studio → Reference templates**, load a template,
   and choose **Cloth simulation → Experimental (NeDO)**. Choose **Run CPU trial**
-  or **Run WebGPU trial**. The trial uses the template's
-  original seed, optional upper-edge support and current wearer. The worker reports
+  or **Run WebGPU trial**. The template starts in its original pose. Choosing
+  **Arrange on wearer** changes the starting pose for both backends, supported
+  vertices, reset, export and import. A second run starts from that same pose.
+  The worker reports
   the reference-cloth strain and contact audit, plus NeDO energy and residual.
 - **LeatherCad** — open **3D Preview → Assembled**. **Export coupled surface**
   downloads the common assembly mesh. Choose **Run coupled CPU trial** or **Run coupled
@@ -37,6 +39,15 @@ worker interrupts a busy CPU trial even between asynchronous task boundaries.
 `execution` is `cpu`, `webgpu` or `auto`. An explicit choice stays strict. Automatic
 selection defaults to CPU if a WebGPU device is unavailable. The lower-level
 `createNedoBrowserSolver` keeps its original WebGPU default for existing callers.
+
+Both browser solvers report `candidatePairsBySurface.cloth` and
+`candidatePairsBySurface.body`. For each group, `vertexTriangle` and `edgeEdge`
+count proximity candidates in the collision search. The browser’s existing
+`candidatePairs` is their total. The Python runner reports only cloth pairs
+in `candidatePairs` and handles the body separately. An imported result has
+no count for body candidates. Use minimum clearance and the application’s
+geometry checks when judging fit. Treat any rejected initial pose as an
+input problem and inspect the panels before attempting a longer run.
 
 The FP32 optimizer can run on WebGPU or the CPU. The CPU implementation
 uses WebAssembly SIMD for the dense layers where available and a scalar

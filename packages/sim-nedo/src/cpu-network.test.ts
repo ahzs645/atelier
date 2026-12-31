@@ -95,6 +95,10 @@ describe("NeDO CPU inference", () => {
           const state = solver.state();
           expect(state.backend).toBe("nedo-cpu");
           expect(state.frame).toBe(expected.frame);
+          const { cloth, body } = state.candidatePairsBySurface;
+          expect(cloth.vertexTriangle + body.vertexTriangle).toBe(state.candidatePairs.vertexTriangle);
+          expect(cloth.edgeEdge + body.edgeEdge).toBe(state.candidatePairs.edgeEdge);
+          if (!job.surface.collision.collider) expect(body).toEqual({ vertexTriangle: 0, edgeEdge: 0 });
           state.positionsM.forEach((x, i) => {
             maxPositionErrorM = Math.max(maxPositionErrorM, Math.abs(x - expected.positionsM[i]));
           });
@@ -111,6 +115,21 @@ describe("NeDO CPU inference", () => {
       } finally { solver.dispose(); }
     }, 60000);
   }
+
+  it("separates static collider candidates and protects accepted counts from a caller", async () => {
+    const { job, checkpoint } = surfaces.find(s => s.job.surface.collision.collider)!;
+    const solver = await createNedoBrowserSolver(job, { execution: "cpu", weights: weights(checkpoint) });
+    try {
+      const before = solver.state();
+      expect(before.candidatePairsBySurface.cloth).toEqual({ vertexTriangle: 0, edgeEdge: 0 });
+      expect(before.candidatePairsBySurface.body).toEqual(before.candidatePairs);
+      expect(before.candidatePairs.vertexTriangle + before.candidatePairs.edgeEdge).toBeGreaterThan(0);
+      const next = solver.state();
+      Object.assign(next.candidatePairsBySurface.body, { edgeEdge: -1 });
+      Object.assign(next.candidatePairsBySurface.cloth, { vertexTriangle: -1 });
+      expect(solver.state().candidatePairsBySurface).toEqual(before.candidatePairsBySurface);
+    } finally { solver.dispose(); }
+  });
 
   it("agrees bit for bit with the scalar path when WebAssembly is blocked", async () => {
     const data = fixture<Fixture>("network-fixture");

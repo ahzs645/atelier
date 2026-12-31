@@ -10,6 +10,8 @@ import { prepareSurfacePotential } from "./physical";
 import { clamp, length, read, scale, sub, type Vec3 } from "./vector";
 
 export type NedoExecution = "auto" | "cpu" | "webgpu";
+type PairCounts = { readonly vertexTriangle: number; readonly edgeEdge: number };
+
 export interface NedoBrowserState {
   readonly backend: "nedo-webgpu-prototype" | "nedo-cpu";
   readonly frame: number;
@@ -19,7 +21,11 @@ export interface NedoBrowserState {
   readonly freeVertexGradientRmsN: number;
   readonly maxActiveSeamGapM: number;
   readonly minBodyClearanceM: number | null;
-  readonly candidatePairs: { readonly vertexTriangle: number; readonly edgeEdge: number };
+  /** Proximity candidates from both surfaces, retained for existing callers. */
+  readonly candidatePairs: PairCounts;
+  /** The Python reference records only cloth candidates in its candidatePairs field.
+   * Counts measure search work. They do not indicate penetrations or active forces. */
+  readonly candidatePairsBySurface: { readonly cloth: PairCounts; readonly body: PairCounts };
 }
 
 /**
@@ -118,11 +124,17 @@ export async function createNedoBrowserSolver(
     if (!Number.isFinite(freeVertexGradientRmsN) || !Object.values(energyJ).every(Number.isFinite)) {
       throw new Error("The NeDO step produced non-finite diagnostics.");
     }
-    const vertexTriangle = pairs.filter(pair => pair.kind === "vt").length;
+    const cloth = { vertexTriangle: 0, edgeEdge: 0 }, body = { vertexTriangle: 0, edgeEdge: 0 };
+    for (const pair of pairs) {
+      const bucket = pair.body ? body : cloth;
+      if (pair.kind === "vt") ++bucket.vertexTriangle;
+      else ++bucket.edgeEdge;
+    }
     return {
       backend, positionsM, frame, simulatedTimeS: frame * dt, energyJ,
       freeVertexGradientRmsN, maxActiveSeamGapM: maxGap, minBodyClearanceM: contact.minBodyClearance(positionsM),
-      candidatePairs: { vertexTriangle, edgeEdge: pairs.length - vertexTriangle },
+      candidatePairs: { vertexTriangle: cloth.vertexTriangle + body.vertexTriangle, edgeEdge: cloth.edgeEdge + body.edgeEdge },
+      candidatePairsBySurface: { cloth, body },
     };
   };
   const evaluate = (positions: Float32Array, inertial: Float32Array, previous: Float32Array,
@@ -233,8 +245,12 @@ export async function createNedoBrowserSolver(
       return out;
     },
     state() {
-      return { ...published, positionsM: published.positionsM.slice(), energyJ: { ...published.energyJ },
-        candidatePairs: { ...published.candidatePairs } };
+      const { cloth, body } = published.candidatePairsBySurface;
+      return {
+        ...published, positionsM: published.positionsM.slice(), energyJ: { ...published.energyJ },
+        candidatePairs: { ...published.candidatePairs },
+        candidatePairsBySurface: { cloth: { ...cloth }, body: { ...body } },
+      };
     },
     reset() {
       if (disposed) return;
