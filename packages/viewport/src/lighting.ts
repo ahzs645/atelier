@@ -120,6 +120,9 @@ export class LightingRig {
   async setEnvironment(
     source: EnvironmentSource,
     intensity = 1,
+    /** An optional prefiltered copy of the stock room. Ownership transfers
+     * to this rig. A failed load falls back to generating the room locally. */
+    loadRoom?: () => Promise<THREE.Texture>,
   ): Promise<EnvironmentResult> {
     const request = ++this.environmentRequest;
     const key = source === 'room' ? 'room' : source.hdri;
@@ -136,15 +139,17 @@ export class LightingRig {
     }
 
     try {
-      const pmrem = this.getPmrem();
       let texture: THREE.Texture;
       if (source === 'room') {
-        const room = new RoomEnvironment();
-        try {
-          texture = pmrem.fromScene(room, 0.04).texture;
-        } finally {
-          room.dispose();
+        let prepared: THREE.Texture | undefined;
+        if (loadRoom) {
+          try {
+            prepared = await loadRoom();
+          } catch {
+            if (!this.isCurrentEnvironmentRequest(request)) return this.cancelledEnvironmentResult();
+          }
         }
+        texture = prepared ?? this.generateRoom();
       } else {
         const hdr = await new RGBELoader()
           .setDataType(THREE.FloatType)
@@ -166,7 +171,7 @@ export class LightingRig {
             if (request === this.environmentRequest) this.setLights(cachedSpecs);
           }
           hdr.mapping = THREE.EquirectangularReflectionMapping;
-          texture = pmrem.fromEquirectangular(hdr).texture;
+          texture = this.getPmrem().fromEquirectangular(hdr).texture;
         } finally {
           hdr.dispose();
         }
@@ -270,6 +275,15 @@ export class LightingRig {
     this.activeEnvironment = null;
     this.pmrem?.dispose();
     this.pmrem = null;
+  }
+
+  private generateRoom(): THREE.Texture {
+    const room = new RoomEnvironment();
+    try {
+      return this.getPmrem().fromScene(room, 0.04).texture;
+    } finally {
+      room.dispose();
+    }
   }
 
   private getPmrem(): THREE.PMREMGenerator {

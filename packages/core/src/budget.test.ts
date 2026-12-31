@@ -11,6 +11,8 @@ it('reserves capacity for input even with missing or tiny device hints', () => {
 })
 
 it('bounds transient software frames without enlarging smaller previews', () => {
+  expect(interactiveBudget().software).toBe(false)
+  expect(interactiveBudget({ renderer: 'ANGLE (SwiftShader Device)' }).software).toBe(true)
   const { previewPixels } = interactiveBudget({ renderer: 'ANGLE (SwiftShader Device)' })
   expect(previewScale(1200, 600, previewPixels)).toBe(0.5)
   expect(previewScale(320, 240, previewPixels)).toBe(1)

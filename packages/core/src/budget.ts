@@ -13,6 +13,7 @@ export function interactiveBudget(traits: DeviceTraits = {}) {
     (deviceMemory != null && deviceMemory > 0 && deviceMemory <= 4)
   const threads = cores && Number.isFinite(cores) && cores > 0 ? Math.floor(cores) : 4
   return {
+    software,
     // Leave the browser a core for input and compositing where possible.
     maxWorkers: Math.max(1, Math.min(threads - 1, software || limited ? 2 : 8)),
     previewPixels: software ? 180_000 : limited ? 750_000 : 2_000_000,

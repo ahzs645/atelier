@@ -14,6 +14,10 @@ vi.mock('three', async (importOriginal) => {
     PMREMGenerator: class {
       compileEquirectangularShader(): void {}
 
+      fromScene(): { texture: THREE.Texture } {
+        return this.fromEquirectangular();
+      }
+
       fromEquirectangular(): { texture: THREE.Texture } {
         const texture = new actual.Texture();
         lightingMocks.generatedTextures.push(texture);
@@ -47,6 +51,48 @@ describe('LightingRig environments', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     lightingMocks.generatedTextures.length = 0;
+  });
+
+  it('owns a prefiltered room and reuses it across changes in intensity', async () => {
+    const scene = new THREE.Scene();
+    const rig = new LightingRig(scene, fakeRenderer());
+    const room = new THREE.Texture();
+    const dispose = vi.spyOn(room, 'dispose');
+    const load = vi.fn(async () => room);
+    expect(await rig.setEnvironment('room', 0.45, load)).toEqual({ ok: true });
+    expect(await rig.setEnvironment('room', 0.6, load)).toEqual({ ok: true });
+    expect(scene.environment).toBe(room);
+    expect(scene.environmentIntensity).toBe(0.6);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(lightingMocks.generatedTextures).toHaveLength(0);
+    rig.dispose();
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('generates the room on failure and releases a superseded load', async () => {
+    const scene = new THREE.Scene();
+    const rig = new LightingRig(scene, fakeRenderer());
+    const room = new THREE.Texture();
+    const dispose = vi.spyOn(room, 'dispose');
+    const pending = rig.setEnvironment('room', 0.5, async () => room);
+    const next = rig.setEnvironment('room', 0.6, async () => { throw new Error('Offline'); });
+    expect((await pending).ok).toBe(false);
+    expect((await next).ok).toBe(true);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(lightingMocks.generatedTextures).toHaveLength(1);
+    expect(scene.environment).toBe(lightingMocks.generatedTextures[0]);
+    rig.dispose();
+  });
+
+  it('clearing a pending load also cancels the fallback', async () => {
+    const scene = new THREE.Scene();
+    const rig = new LightingRig(scene, fakeRenderer());
+    const pending = rig.setEnvironment('room', 1, async () => { throw new Error('Missing'); });
+    rig.clearEnvironment();
+    expect((await pending).ok).toBe(false);
+    expect(lightingMocks.generatedTextures).toHaveLength(0);
+    expect(scene.environment).toBeNull();
+    rig.dispose();
   });
 
   it('does not install a pending HDRI after clearEnvironment', async () => {
