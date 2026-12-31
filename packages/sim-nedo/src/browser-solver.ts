@@ -202,8 +202,8 @@ export async function createNedoBrowserSolver(
           // such as a surface at rest. Remember the lowest potential the step has seen.
           const start = evaluate(previous, inertial, previous, acceptedSnapshot, planes);
           const startPotentialJ = totalEnergy(start.energyJ);
-          let lowest = { seed: { positions: previous, snapshot: acceptedSnapshot }, stats: start, samples: 0 };
-          const point = (stats: typeof start) => ({ seed, stats, samples: trace?.length ?? 0 });
+          let lowest = { seed: { positions: previous, snapshot: acceptedSnapshot }, stats: start, history: acceptedHistory, samples: 0 };
+          const point = (stats: typeof start) => ({ seed, stats, history: acceptedHistory, samples: trace?.length ?? 0 });
           for (let iteration = 0; iteration < iterations; iteration++) {
             const old = seed.positions;
             const stats = evaluate(old, inertial, previous, seed.snapshot, planes);
@@ -219,6 +219,9 @@ export async function createNedoBrowserSolver(
           // lowest potential would freeze such a surface, so it keeps the last iterate.
           if (!contact.dividesSeams && totalEnergy(end.stats.energyJ) > startPotentialJ) end = lowest;
           seed = end.seed;
+          // The next step needs the gradient, displacement and scale of the
+          // iterate we kept, even if the optimizer tried later proposals.
+          acceptedHistory = end.history;
           const frame = acceptedState.frame + 1;
           if (trace) await options.verifyStep!(end.samples ? trace.slice(0, end.samples) : [previous.slice(), previous.slice()], frame);
           acceptedState = diagnostics(seed.positions, frame, end.stats, seed.snapshot.pairs);

@@ -61,11 +61,29 @@ describe("NeDO physical step", () => {
     stub.propose = gradient => 1e-3 / Math.max(1e-30, ...gradient.map(Math.abs));
     for (let i = 0; i < 5; i++) await solver.step(job.timestepS);
     expect(stub.histories).toHaveLength(20);
+    expect(stub.histories[job.iterations]).toEqual(stub.histories[0]);
     expect(solver.read()).toEqual(start);
     for (const trace of traces) {
       expect(trace.length).toBeGreaterThan(1);
       expect(trace.at(-1)).toEqual(start);
     }
+  });
+
+  it("restores the optimizer history of an intermediate minimum", async () => {
+    const job = { ...pairJob(9.81), iterations: 2 };
+    const traces: (readonly Float32Array[])[] = [];
+    const solver = await solverFor(job, { verifyStep: trace => { traces.push(trace); } });
+    // Start with a partial fall. The next proposal moves uphill past the
+    // original energy, so only the first optimizer update should survive.
+    stub.propose = gradient => stub.histories.length === 1
+      ? -.5 * job.timestepS ** 2 / Math.max(...job.surface.vertexMassKg)
+      : 1e-3 / Math.max(1e-30, ...gradient.map(Math.abs));
+    try {
+      await solver.step(2 * job.timestepS);
+      expect(traces[0]).toHaveLength(3); // previous, predictor, first update
+      expect(traces[0][2][1]).toBeLessThan(traces[0][0][1]);
+      expect(stub.histories[2]).toEqual(stub.histories[1]);
+    } finally { solver.dispose(); }
   });
 
   it("starts from the fall that a vertex made over the last step", async () => {
