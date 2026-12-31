@@ -18,6 +18,7 @@ export type SolveWorkerServerMessage<TResult, TProgress> =
 
 export interface SolveWorker {
   onmessage: ((event: MessageEvent<unknown>) => void) | null;
+  onmessageerror?: ((event: MessageEvent<unknown>) => void) | null;
   onerror: ((event: ErrorEvent) => void) | null;
   postMessage(message: unknown, transfer?: Transferable[]): void;
   terminate(): void;
@@ -25,6 +26,7 @@ export interface SolveWorker {
 
 export interface SolveWorkerScope {
   onmessage: ((event: MessageEvent<unknown>) => void) | null;
+  onmessageerror?: ((event: MessageEvent<unknown>) => void) | null;
   postMessage(message: unknown, transfer?: Transferable[]): void;
 }
 
@@ -33,8 +35,7 @@ export interface WorkerSteadySolverPluginOptions<TQuery> {
   createWorker: () => SolveWorker;
   /**
    * `message` sends a cooperative cancel and always discards late responses.
-   * `terminate` stops the worker immediately and prepares a fresh worker for
-   * the next solve.
+   * `terminate` stops the worker immediately. The next solve starts a fresh one.
    */
   cancelMode?: "message" | "terminate";
   transferQuery?: (query: TQuery) => Transferable[];
@@ -69,156 +70,139 @@ export function createWorkerSteadySolverPlugin<
     backend: "worker",
     prepare: async (input, context) => {
       let worker: SolveWorker | null = null;
-      let ready: Promise<void> = Promise.resolve();
+      let ready: Promise<void>;
+      let rejectReady: ((error: unknown) => void) | undefined;
       let nextRequestId = 0;
       let disposed = false;
       const pending = new Map<number, WorkerPending<TResult, TProgress>>();
       const mapError = options.mapError ?? ((message: string) => new Error(message));
 
-      const rejectPending = (error: unknown): void => {
-        for (const request of pending.values()) {
-          request.removeAbortListener();
-          request.reject(error);
+      const take = (id: number) => {
+        const request = pending.get(id);
+        pending.delete(id);
+        request?.removeAbortListener();
+        return request;
+      };
+
+      const stop = (error: unknown, dispose = false) => {
+        const retired = worker;
+        worker = null;
+        rejectReady?.(error);
+        rejectReady = undefined;
+        for (const id of pending.keys()) take(id)?.reject(error);
+        if (!retired) return;
+        retired.onmessage = retired.onmessageerror = retired.onerror = null;
+        if (dispose) {
+          try {
+            retired.postMessage({ type: "dispose" } satisfies SolveWorkerClientMessage<TInput, TQuery>);
+          } catch { /* A stopped worker still needs terminating. */ }
         }
-        pending.clear();
+        retired.terminate();
       };
 
       const spawn = (): Promise<void> => {
         const nextWorker = options.createWorker();
         worker = nextWorker;
         return new Promise<void>((resolve, reject) => {
-          let prepared = false;
+          rejectReady = reject;
           nextWorker.onmessage = (event) => {
-            const message = event.data as SolveWorkerServerMessage<
-              TResult,
-              TProgress
-            >;
+            if (worker !== nextWorker) return;
+            const message = event.data as SolveWorkerServerMessage<TResult, TProgress>;
             if (message.type === "ready") {
-              prepared = true;
+              rejectReady = undefined;
               resolve();
-              return;
-            }
-            if (message.type === "error" && message.requestId === undefined) {
-              const error = mapError(message.message);
-              if (!prepared) reject(error);
-              rejectPending(error);
-              return;
-            }
-            if (!("requestId" in message)) return;
-            const requestId = message.requestId;
-            if (requestId === undefined) return;
-            const request = pending.get(requestId);
-            if (!request) return;
-            if (message.type === "progress") {
-              request.onProgress?.(message.progress);
-            } else if (message.type === "result") {
-              pending.delete(requestId);
-              request.removeAbortListener();
-              request.resolve(message.result);
             } else if (message.type === "error") {
-              pending.delete(requestId);
-              request.removeAbortListener();
-              request.reject(mapError(message.message));
+              const error = mapError(message.message);
+              if (message.requestId === undefined) stop(error);
+              else take(message.requestId)?.reject(error);
+            } else if (message.type === "result") {
+              take(message.requestId)?.resolve(message.result);
+            } else if (message.type === "progress") {
+              pending.get(message.requestId)?.onProgress?.(message.progress);
             }
           };
           nextWorker.onerror = (event) => {
-            const error = mapError(event.message || "Steady solver worker failed");
-            if (!prepared) reject(error);
-            rejectPending(error);
+            if (worker === nextWorker) stop(mapError(event.message || "Steady solver worker failed"));
           };
-          nextWorker.postMessage(
-            { type: "prepare", input } satisfies SolveWorkerClientMessage<
-              TInput,
-              TQuery
-            >,
-          );
+          nextWorker.onmessageerror = () => {
+            if (worker === nextWorker) stop(mapError("Cannot read the steady solver worker response"));
+          };
+          try {
+            nextWorker.postMessage({ type: "prepare", input } satisfies SolveWorkerClientMessage<TInput, TQuery>);
+          } catch (error) {
+            stop(error);
+          }
         });
       };
 
-      if (context.signal?.aborted) {
-        throw context.signal.reason ?? abortError();
-      }
+      const signal = context.signal;
+      if (signal?.aborted) throw signal.reason ?? abortError();
       ready = spawn();
-      if (context.signal) {
-        const signal = context.signal;
-        let rejectAbort = (error: unknown): void => {
-          void error;
-        };
-        const aborted = new Promise<never>((_resolve, reject) => {
-          rejectAbort = reject;
-        });
-        const onAbort = (): void => {
-          (worker as SolveWorker | null)?.terminate();
-          rejectAbort(signal.reason ?? abortError());
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        try {
-          await Promise.race([ready, aborted]);
-        } finally {
-          signal.removeEventListener("abort", onAbort);
-        }
-      } else {
+      const abortStartup = () => stop(signal?.reason ?? abortError());
+      signal?.addEventListener("abort", abortStartup, { once: true });
+      try {
+        if (signal?.aborted) abortStartup();
         await ready;
+        if (signal?.aborted) throw signal.reason ?? abortError();
+      } finally {
+        signal?.removeEventListener("abort", abortStartup);
       }
 
       const session: SteadySolverSession<TQuery, TResult, TProgress> = {
         solve: async (query, solveOptions = {}) => {
           if (disposed) throw new Error("Steady solver worker disposed");
-          await ready;
-          if (solveOptions.signal?.aborted) {
-            throw solveOptions.signal.reason ?? abortError();
-          }
+          const { signal, onProgress } = solveOptions;
+          if (signal?.aborted) throw signal.reason ?? abortError();
+          if (!worker) ready = spawn();
           const requestId = ++nextRequestId;
           return new Promise<TResult>((resolve, reject) => {
-            const onAbort = (): void => {
-              const request = pending.get(requestId);
-              if (!request) return;
-              pending.delete(requestId);
-              request.removeAbortListener();
-              reject(solveOptions.signal?.reason ?? abortError());
+            let posted = false;
+            const cancel = (reason: unknown) => {
+              if (!take(requestId)) return;
+              reject(reason);
               if (options.cancelMode === "terminate") {
-                worker?.terminate();
-                rejectPending(abortError());
-                ready = spawn();
-                void ready.catch(() => {
-                  // The next solve observes a failed worker restart.
-                });
-              } else {
-                worker?.postMessage({
-                  type: "cancel",
-                  requestId,
-                } satisfies SolveWorkerClientMessage<TInput, TQuery>);
+                stop(abortError());
+              } else if (posted) {
+                try {
+                  worker?.postMessage({ type: "cancel", requestId } satisfies SolveWorkerClientMessage<TInput, TQuery>);
+                } catch (error) {
+                  stop(error);
+                }
               }
             };
-            solveOptions.signal?.addEventListener("abort", onAbort, {
-              once: true,
-            });
+            // Register before waiting for a replacement worker so cancellation
+            // and disposal also settle queries that have not been posted yet.
+            const onAbort = () => cancel(signal?.reason ?? abortError());
             pending.set(requestId, {
-              resolve,
-              reject,
-              onProgress: solveOptions.onProgress,
-              removeAbortListener: () =>
-                solveOptions.signal?.removeEventListener("abort", onAbort),
+              resolve, reject,
+              onProgress(progress) {
+                try { onProgress?.(progress); }
+                catch (error) { cancel(error); }
+              },
+              removeAbortListener: () => signal?.removeEventListener("abort", onAbort),
             });
-            worker?.postMessage(
-              {
-                type: "solve",
-                requestId,
-                query,
-              } satisfies SolveWorkerClientMessage<TInput, TQuery>,
-              options.transferQuery?.(query),
-            );
+            signal?.addEventListener("abort", onAbort, { once: true });
+            void ready.then(() => {
+              if (!pending.has(requestId)) return;
+              try {
+                const transfer = options.transferQuery?.(query);
+                if (!pending.has(requestId)) return;
+                posted = true;
+                worker?.postMessage(
+                  { type: "solve", requestId, query } satisfies SolveWorkerClientMessage<TInput, TQuery>,
+                  transfer,
+                );
+              } catch (error) {
+                take(requestId)?.reject(error);
+              }
+            }, (error: unknown) => take(requestId)?.reject(error));
+            if (signal?.aborted) onAbort();
           });
         },
         dispose: () => {
           if (disposed) return;
           disposed = true;
-          rejectPending(new Error("Steady solver worker disposed"));
-          worker?.postMessage({
-            type: "dispose",
-          } satisfies SolveWorkerClientMessage<TInput, TQuery>);
-          worker?.terminate();
-          worker = null;
+          stop(new Error("Steady solver worker disposed"), true);
         },
       };
       return session;
@@ -259,7 +243,11 @@ export function serveSteadySolverPlugin<
     } satisfies SolveWorkerServerMessage<TResult, TProgress>);
   };
 
+  scope.onmessageerror = () => {
+    if (!disposed) postError("Cannot read the steady solver worker request");
+  };
   scope.onmessage = (event) => {
+    if (disposed) return;
     const message = event.data as SolveWorkerClientMessage<TInput, TQuery>;
     if (message.type === "prepare") {
       void Promise.resolve()
@@ -315,7 +303,9 @@ export function serveSteadySolverPlugin<
         }),
       )
       .then((result) => {
-        if (!controllers.delete(message.requestId)) return;
+        if (!controllers.has(message.requestId)) return;
+        // Keep the request live until the transfer succeeds. A clone error
+        // must reach the caller through the same correlated error path.
         scope.postMessage(
           {
             type: "result",
@@ -324,6 +314,7 @@ export function serveSteadySolverPlugin<
           } satisfies SolveWorkerServerMessage<TResult, TProgress>,
           options.transferResult?.(result),
         );
+        controllers.delete(message.requestId);
       })
       .catch((error: unknown) => {
         if (!controllers.delete(message.requestId)) return;
@@ -336,7 +327,7 @@ export function serveSteadySolverPlugin<
 
   return () => {
     disposed = true;
-    scope.onmessage = null;
+    scope.onmessage = scope.onmessageerror = null;
     for (const controller of controllers.values()) controller.abort();
     controllers.clear();
     session?.dispose();
