@@ -2,6 +2,8 @@
 
 import * as THREE from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { postFxInternal } from './post';
+import { cameraRigInternal } from './camera';
 import { RenderLeaseCounter, Viewport } from './viewport';
 
 afterEach(() => {
@@ -96,6 +98,17 @@ describe('Viewport lifecycle', () => {
     expect(setSize).toHaveBeenLastCalledWith(300, 200, false);
     expect((viewport.camera.camera as THREE.PerspectiveCamera).aspect).toBe(1.5);
 
+    // Invalidation and even leases stay dormant when the pane is away.
+    viewport.setActive(false);
+    const release = viewport.acquireRenderLease('preview');
+    viewport.invalidate();
+    expect(cancelFrame).toHaveBeenCalledWith(41);
+    expect(requestFrame).toHaveBeenCalledOnce();
+    viewport.setActive(true);
+    viewport.setActive(true);
+    release();
+    expect(requestFrame).toHaveBeenCalledTimes(2);
+
     const texture = new THREE.Texture();
     const geometry = new THREE.BoxGeometry();
     const material = new THREE.MeshBasicMaterial({ map: texture });
@@ -117,7 +130,33 @@ describe('Viewport lifecycle', () => {
 
     window.dispatchEvent(new Event('resize'));
     expect(setSize).toHaveBeenCalledTimes(2);
-    expect(requestFrame).toHaveBeenCalledOnce();
+    expect(requestFrame).toHaveBeenCalledTimes(2);
+    expect(cancelFrame).toHaveBeenCalledTimes(2);
+  });
+
+  it('bypasses expensive passes only in motion and restores them for captures and the last frame', () => {
+    const container = document.createElement('div');
+    const canvas = document.createElement('canvas');
+    const renderer = {
+      domElement: canvas, shadowMap: {}, render: vi.fn(), dispose: vi.fn(), setSize: vi.fn(), setPixelRatio: vi.fn(),
+    } as unknown as THREE.WebGLRenderer;
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => frames.push(callback));
+    const viewport = new Viewport({ container, postProcessing: false, rendererFactory: () => renderer });
+    viewport.motionPostPixels = 1;
+    vi.spyOn(viewport.camera[cameraRigInternal], 'update').mockReturnValueOnce(true).mockReturnValue(false);
+    const effects = vi.spyOn(viewport.post[postFxInternal], 'render').mockReturnValue(true);
+    frames.shift()!(0);
+    expect(renderer.render).toHaveBeenCalledOnce();
+    expect(effects).not.toHaveBeenCalled();
+    frames.shift()!(16);
+    expect(effects).toHaveBeenCalledOnce();
+    expect(frames).toHaveLength(0);
+    const held = viewport.fixFrames(1080, 1920);
+    held.render();
+    expect(effects).toHaveBeenCalledTimes(2);
+    held.end();
+    viewport.dispose();
   });
 
   it('holds one frame size for a film, draws only when asked, and goes back to its pane', () => {

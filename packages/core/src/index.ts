@@ -8,6 +8,10 @@ export {
   type Id,
 } from './doc';
 export { DerivationGraph } from './derivation';
+export { createDraftStore, createWriteQueue, DraftConflictError, type DraftHeader } from './persist/revisions';
+export { createWorkerClient, type WorkerRequestOptions } from './worker-client';
+export { interactiveBudget, previewScale, type DeviceTraits } from './budget';
+export { watchSurface, watchVisibility, sizeCanvas, type SurfaceFrame, type SurfaceVisibility } from './surface';
 export { Selection } from './selection';
 export {
   CommandRegistry,

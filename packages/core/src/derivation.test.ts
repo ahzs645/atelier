@@ -2,6 +2,21 @@ import { describe, expect, it, vi } from 'vitest';
 import { DerivationGraph } from './index';
 
 describe('DerivationGraph', () => {
+  it('respects semantic equality for newly allocated immutable inputs', () => {
+    const graph = new DerivationGraph();
+    const equal = (a: number[], b: number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+    graph.set('list', [1, 2], equal);
+    const project = vi.fn((values: number[]) => values.join());
+    graph.define<[number[]]>('labels', ['list'], project);
+    expect(graph.get('labels')).toBe('1,2');
+    graph.set('list', [1, 2], equal);
+    expect(graph.get('labels')).toBe('1,2');
+    expect(project).toHaveBeenCalledOnce();
+    graph.set('list', [2, 1], equal);
+    expect(graph.get('labels')).toBe('2,1');
+    expect(project).toHaveBeenCalledTimes(2);
+  });
+
   it('reruns what an edit reaches and nothing else', () => {
     const graph = new DerivationGraph();
     const runs: string[] = [];

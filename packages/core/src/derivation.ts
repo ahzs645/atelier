@@ -23,8 +23,10 @@ interface Node {
 export class DerivationGraph {
   readonly #nodes = new Map<Id, Node>();
 
-  /** Set a value that is given rather than computed. */
-  set(id: Id, value: unknown): void {
+  /** An optional equality check lets a view supply a fresh list of the
+   * same immutable entries without invalidating its derived geometry.
+   * As with get<T>, each input id must keep the same type. */
+  set<T>(id: Id, value: T, equal?: (previous: T, next: T) => boolean): void {
     const node = this.#nodes.get(id);
     if (!node) {
       this.#nodes.set(id, {
@@ -33,7 +35,7 @@ export class DerivationGraph {
       return;
     }
     if (node.compute) throw new Error(`"${id}" is computed; delete it before setting it`);
-    if (Object.is(node.value, value)) return;
+    if (Object.is(node.value, value) || equal?.(node.value as T, value)) return;
     node.value = value;
     node.version += 1;
     this.#invalidate(node);

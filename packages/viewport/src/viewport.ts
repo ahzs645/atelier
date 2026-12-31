@@ -78,10 +78,15 @@ export class Viewport {
   readonly overlays: OverlayLayer;
   readonly gizmos: GizmoService;
 
+  /** Maximum backing pixels for post-processing during camera motion.
+   * The final stationary frame and explicit captures always use the full pipeline. */
+  motionPostPixels = Infinity;
+
   private readonly container: HTMLElement;
   private readonly view: Window | null;
   private projection: Projection;
-  private frame = 0;
+  private frame: number | null = null;
+  private active = true;
   private dirty = true;
   private disposed = false;
   private fixed: { width: number; height: number } | null = null;
@@ -157,10 +162,23 @@ export class Viewport {
     this.invalidate();
   }
 
+  /** Pause scheduled paints only. Explicit image and movie captures still
+   * render synchronously, even if the editor is showing a different pane. */
+  setActive(active: boolean): void {
+    if (this.disposed || active === this.active) return;
+    this.active = active;
+    if (!active) {
+      if (this.frame !== null) this.view?.cancelAnimationFrame(this.frame);
+      this.frame = null;
+    } else {
+      this.invalidate();
+    }
+  }
+
   invalidate(): void {
     if (this.disposed) return;
     this.dirty = true;
-    if (this.frame !== 0) return;
+    if (!this.active || this.frame !== null || this.fixed) return;
     if (this.view) {
       this.frame = this.view.requestAnimationFrame(this.renderFrame);
     }
@@ -223,8 +241,8 @@ export class Viewport {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.view && this.frame !== 0) this.view.cancelAnimationFrame(this.frame);
-    this.frame = 0;
+    if (this.view && this.frame !== null) this.view.cancelAnimationFrame(this.frame);
+    this.frame = null;
     this.renderLeases.dispose();
     this.view?.removeEventListener('resize', this.handleWindowResize);
     this.gizmos.dispose();
@@ -240,8 +258,10 @@ export class Viewport {
     }
   }
 
-  private render(): void {
-    if (!this.post[postFxInternal].render()) {
+  private render(moving = false): void {
+    const canvas = this.renderer.domElement;
+    const fast = moving && canvas.width * canvas.height > this.motionPostPixels;
+    if (fast || !this.post[postFxInternal].render()) {
       this.renderer.render(this.scene, this.camera.camera);
     }
   }
@@ -280,13 +300,15 @@ export class Viewport {
   }
 
   private readonly renderFrame = (): void => {
-    this.frame = 0;
-    if (this.disposed || this.fixed) return;
+    this.frame = null;
+    if (this.disposed || !this.active || this.fixed) return;
     const wasDirty = this.dirty;
     this.dirty = false;
     const controlsChanged = this.camera[cameraRigInternal].update();
     const leased = this.renderLeaseCount > 0;
-    if (wasDirty || controlsChanged || this.dirty || leased) this.render();
+    // The first stationary update following motion is dirty, so it restores
+    // post-processing even when the final camera pose is already exact.
+    if (wasDirty || controlsChanged || this.dirty || leased) this.render(controlsChanged);
     if (controlsChanged || this.renderLeaseCount > 0) this.invalidate();
   };
 
