@@ -174,10 +174,12 @@ export function prepareBrowserContact(
     return { positions: positions.slice(), pairs };
   }
 
-  function checkInitial(positions: Float32Array): void {
+  function checkInitial(positions: Float32Array) {
     if (detect(positions, SEPARATION_EPS, true).pairs.length) throw new Error("The initial surface has touching non-incident features.");
-    const clearance = minBodyClearance(positions);
+    const planes = bodyPlanes(positions);
+    const clearance = minBodyClearance(planes);
     if (clearance !== null && clearance < -SEPARATION_EPS) throw new Error("The initial surface is inside the collider.");
+    return planes;
   }
 
   function bodyPlanes(positions: Float32Array) {
@@ -186,8 +188,7 @@ export function prepareBrowserContact(
     return Array.from({ length: count }, (_, vertex) => closestBodyPoint(geometry, read(positions, vertex), bodyTree, closedBody));
   }
 
-  function minBodyClearance(positions: Float32Array): number | null {
-    const planes = bodyPlanes(positions);
+  function minBodyClearance(planes: ReturnType<typeof bodyPlanes>): number | null {
     return planes.length ? planes.reduce((min, hit) => Math.min(min, hit.clearance), Infinity) : null;
   }
 
