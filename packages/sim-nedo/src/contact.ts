@@ -103,12 +103,22 @@ export function prepareBrowserContact(
   const meshFilter = exclusions(count, clothEdges, [], collision.filterRings);
   const seamFilter = surface.seams.some(seam => seam.active && seam.restGapM === 0) ?
     exclusions(count, clothEdges, surface.seams, collision.filterRings) : meshFilter;
-  const meshEdges = clothEdges.map(meshFilter.elementGroups), meshFaces = clothFaces.map(meshFilter.elementGroups);
-  const seamEdges = clothEdges.map(seamFilter.elementGroups), seamFaces = clothFaces.map(seamFilter.elementGroups);
-  const nearVertex = (vertex: number, related: Set<number>, filter: ReturnType<typeof exclusions>) =>
-    [...related].some(id => filter.near[vertex].has(id));
-  const nearEdges = (a: Set<number>, b: Set<number>, filter: ReturnType<typeof exclusions>) =>
-    [...a].some(id => nearVertex(id, b, filter));
+  // Without virtual seams each mesh group is the vertex itself. Resolve the
+  // virtual groups once, leaving the hot path with short, immutable lists.
+  const seamEdges = seamFilter === meshFilter ? clothEdges : clothEdges.map(edge => [...seamFilter.elementGroups(edge)]);
+  const seamFaces = seamFilter === meshFilter ? clothFaces : clothFaces.map(face => [...seamFilter.elementGroups(face)]);
+  const nearVertex = (vertex: number, related: number[], filter: ReturnType<typeof exclusions>) => {
+    const near = filter.near[vertex];
+    for (let i = 0; i < related.length; i++) if (near.has(related[i])) return true;
+    return false;
+  };
+  const nearEdges = (a: number[], b: number[], filter: ReturnType<typeof exclusions>) => {
+    for (let i = 0; i < a.length; i++) if (nearVertex(a[i], b, filter)) return true;
+    return false;
+  };
+  // With no extra rings, the mesh filter only excludes shared vertices,
+  // already tested below. The seam filter can still join distinct vertices.
+  const extraRings = collision.filterRings > 1;
 
   function detect(positions: Float32Array, cutoff = radius, initial = false): ContactSnapshot {
     const geometry = combined(positions);
@@ -128,14 +138,14 @@ export function prepareBrowserContact(
     for (let vertex = 0; vertex < count; vertex++) {
       const bounds = boundsFor(geometry, [vertex]);
       visitNearby(faceTree, bounds, cutoff2, ({ ids, index }) => {
-        if (ids.includes(vertex) || (!initial && nearVertex(vertex, meshFaces[index], meshFilter))) return;
+        if (ids.includes(vertex) || (!initial && extraRings && nearVertex(vertex, ids, meshFilter))) return;
         const seamNeighbor = !initial && seamFilter !== meshFilter && nearVertex(vertex, seamFaces[index], seamFilter);
-        store("vt", [vertex, ...ids], false, seamNeighbor);
+        store("vt", [vertex, ids[0], ids[1], ids[2]], false, seamNeighbor);
       });
-      visitNearby(bodyTree, bounds, cutoff2, ({ ids }) => store("vt", [vertex, ...ids], true, false));
+      visitNearby(bodyTree, bounds, cutoff2, ({ ids }) => store("vt", [vertex, ids[0], ids[1], ids[2]], true, false));
     }
     for (const { id, bounds } of bodyVertices) {
-      visitNearby(faceTree, bounds, cutoff2, ({ ids }) => store("vt", [id, ...ids], true, false));
+      visitNearby(faceTree, bounds, cutoff2, ({ ids }) => store("vt", [id, ids[0], ids[1], ids[2]], true, false));
     }
     const checkCrossing = (edge: readonly number[], face: readonly number[]) => {
       if (!edge.some(id => face.includes(id)) && edgeCrossesTriangle(geometry, edge, face)) {
@@ -144,13 +154,13 @@ export function prepareBrowserContact(
     };
     for (const { ids, index, bounds } of edges) {
       visitNearby(edgeTree, bounds, cutoff2, other => {
-        if (other.index <= index || ids.some(id => other.ids.includes(id)) ||
-            (!initial && nearEdges(meshEdges[index], meshEdges[other.index], meshFilter))) return;
+        if (other.index <= index || other.ids.includes(ids[0]) || other.ids.includes(ids[1]) ||
+            (!initial && extraRings && nearEdges(ids, other.ids, meshFilter))) return;
         const seamNeighbor = !initial && seamFilter !== meshFilter &&
           nearEdges(seamEdges[index], seamEdges[other.index], seamFilter);
-        store("ee", [...ids, ...other.ids], false, seamNeighbor);
+        store("ee", [ids[0], ids[1], other.ids[0], other.ids[1]], false, seamNeighbor);
       });
-      visitNearby(staticEdgeTree, bounds, cutoff2, other => store("ee", [...ids, ...other.ids], true, false));
+      visitNearby(staticEdgeTree, bounds, cutoff2, other => store("ee", [ids[0], ids[1], other.ids[0], other.ids[1]], true, false));
       if (initial) {
         visitNearby(faceTree, bounds, cutoff2, face => checkCrossing(ids, face.ids));
         visitNearby(bodyTree, bounds, cutoff2, face => checkCrossing(ids, face.ids));
@@ -164,10 +174,12 @@ export function prepareBrowserContact(
     return { positions: positions.slice(), pairs };
   }
 
-  function checkInitial(positions: Float32Array): void {
+  function checkInitial(positions: Float32Array) {
     if (detect(positions, SEPARATION_EPS, true).pairs.length) throw new Error("The initial surface has touching non-incident features.");
-    const clearance = minBodyClearance(positions);
+    const planes = bodyPlanes(positions);
+    const clearance = minBodyClearance(planes);
     if (clearance !== null && clearance < -SEPARATION_EPS) throw new Error("The initial surface is inside the collider.");
+    return planes;
   }
 
   function bodyPlanes(positions: Float32Array) {
@@ -176,8 +188,7 @@ export function prepareBrowserContact(
     return Array.from({ length: count }, (_, vertex) => closestBodyPoint(geometry, read(positions, vertex), bodyTree, closedBody));
   }
 
-  function minBodyClearance(positions: Float32Array): number | null {
-    const planes = bodyPlanes(positions);
+  function minBodyClearance(planes: ReturnType<typeof bodyPlanes>): number | null {
     return planes.length ? planes.reduce((min, hit) => Math.min(min, hit.clearance), Infinity) : null;
   }
 
@@ -197,15 +208,20 @@ export function prepareBrowserContact(
     for (let i = 0; i < current.length; i++) delta[i] = proposal[i] - current[i];
     const fractions = new Float64Array(count).fill(1);
     let step2 = 0, extent = 0;
-    for (let id = 0; id < count; id++) step2 = Math.max(step2, norm2(read(delta, id)));
+    const moving = new Uint8Array(vertexCount);
+    for (let id = 0; id < count; id++) {
+      const squared = norm2(read(delta, id));
+      if (squared !== 0) moving[id] = 1;
+      step2 = Math.max(step2, squared);
+    }
     for (const value of geometry) extent = Math.max(extent, Math.abs(value));
     // Farther pairs cannot meet during this move.
     const reach = 2 * maxDrift(snapshot, current) + (2 * Math.sqrt(step2) + 24 * roundingEps(extent)) / PLANE_MARGIN;
     for (const pair of snapshot.pairs) {
       if (pair.distanceM > reach) continue;
-      const motions = pair.ids.map(id => read(delta, id));
-      if (motions.every(value => norm2(value) === 0)) continue;
-      truncatePair(geometry, pair, motions, fractions);
+      const ids = pair.ids;
+      if (!moving[ids[0]] && !moving[ids[1]] && !moving[ids[2]] && !moving[ids[3]]) continue;
+      truncatePair(geometry, pair, delta, fractions);
     }
 
     let refresh = false;
@@ -270,16 +286,24 @@ export function prepareBrowserContact(
   return { motionBudgetM: motionBudget, dividesSeams, detect, checkInitial, project, bodyPlanes, minBodyClearance, evaluate };
 }
 
-function truncatePair(geometry: Float64Array, pair: Pair, motion: Vec3[], fractions: Float64Array): void {
-  const points = pair.ids.map(id => read(geometry, id));
+function truncatePair(geometry: Float64Array, pair: Pair, deltaXYZ: Float64Array, fractions: Float64Array): void {
+  const ids = pair.ids;
   const split = pair.kind === "vt" ? 1 : 2;
-  const eps = roundingEps(Math.max(...points.flat().map(Math.abs)));
+  // Test the swept box directly in the packed arrays. Only the pairs which
+  // still need a separating plane need arrays of points and motions.
+  let extent = 0;
+  for (const id of ids) {
+    const offset = 3 * id;
+    extent = Math.max(extent, Math.abs(geometry[offset]), Math.abs(geometry[offset + 1]), Math.abs(geometry[offset + 2]));
+  }
+  const eps = roundingEps(extent);
   // An axis separating the full swept bounds is a certificate for the whole
   // proposal. Reserve feature queries and divider planes for the near pairs.
   for (let axis = 0; axis < 3; axis++) {
     let minA = Infinity, minB = Infinity, maxA = -Infinity, maxB = -Infinity;
-    for (let i = 0; i < points.length; i++) {
-      const start = points[i][axis], end = start + motion[i][axis];
+    for (let i = 0; i < ids.length; i++) {
+      const offset = ids[i] * 3 + axis;
+      const start = geometry[offset], end = start + deltaXYZ[offset];
       if (i < split) {
         minA = Math.min(minA, start, end);
         maxA = Math.max(maxA, start, end);
@@ -290,8 +314,10 @@ function truncatePair(geometry: Float64Array, pair: Pair, motion: Vec3[], fracti
     }
     if (minA - maxB >= 2 * eps || minB - maxA >= 2 * eps) return;
   }
-  const positive = points.slice(0, split), negative = points.slice(split);
-  const origin = negative[0];
+  const points = ids.map(id => read(geometry, id));
+  const motion = ids.map(id => read(deltaXYZ, id));
+  const origin = points[split];
+  const relative = points.map(point => sub(point, origin));
   const feature = closestFeature(geometry, pair.ids, pair.kind);
   const a = sub(points[1], points[0]), b = sub(points[3], points[2]);
   const faceNormal = cross(sub(points[2], points[1]), b);
@@ -304,31 +330,39 @@ function truncatePair(geometry: Float64Array, pair: Pair, motion: Vec3[], fracti
     if (magnitude <= 1e-12) continue;
     for (const sign of [1, -1]) {
       const normal = scale(axis, sign / magnitude);
-      const negativeSupport = Math.max(...negative.map(point => dot(normal, sub(point, origin))));
-      const gap = Math.min(...positive.map(point => dot(normal, sub(point, origin)))) - negativeSupport;
+      let negativeSupport = -Infinity, positiveSupport = Infinity;
+      for (let i = 0; i < points.length; i++) {
+        const projection = dot(normal, relative[i]);
+        if (i < split) positiveSupport = Math.min(positiveSupport, projection);
+        else negativeSupport = Math.max(negativeSupport, projection);
+      }
+      const gap = positiveSupport - negativeSupport;
       if (gap > (best?.gap ?? 0)) best = { gap, normal, negativeSupport };
     }
     if (best && best.gap >= 2 * eps) break;
   }
   if (!best) throw new Error("NeDO could not separate a contact pair.");
   const { gap, normal, negativeSupport } = best;
-  if (pair.seamNeighbor) {
-    const sweptProjection = points.map((point, index) => {
-      const start = dot(normal, sub(point, origin));
-      const end = start + dot(normal, motion[index]);
-      return index < split ? Math.min(start, end) : Math.max(start, end);
-    });
-    if (Math.min(...sweptProjection.slice(0, split)) - Math.max(...sweptProjection.slice(split)) >= 2 * eps) return;
+  let approachA = 0, approachB = 0, sweptA = Infinity, sweptB = -Infinity;
+  for (let i = 0; i < points.length; i++) {
+    const move = dot(normal, motion[i]);
+    if (i < split) approachA = Math.max(approachA, -move);
+    else approachB = Math.max(approachB, move);
+    if (pair.seamNeighbor) {
+      const start = dot(normal, relative[i]);
+      if (i < split) sweptA = Math.min(sweptA, start, start + move);
+      else sweptB = Math.max(sweptB, start, start + move);
+    }
   }
-  const approachA = Math.max(0, ...motion.slice(0, split).map(delta => -dot(normal, delta)));
-  const approachB = Math.max(0, ...motion.slice(split).map(delta => dot(normal, delta)));
+  if (pair.seamNeighbor && sweptA - sweptB >= 2 * eps) return;
   const minimumRatio = gap < 2 * eps ? 0.5 : Math.max(0.05, eps / gap);
   const ratio = approachA + approachB > 0 ? clamp(approachB / (approachA + approachB), minimumRatio, 1 - minimumRatio) : 0.5;
   const plane = negativeSupport + ratio * gap;
-  for (const [corner, id] of pair.ids.entries()) {
+  for (let corner = 0; corner < ids.length; corner++) {
+    const id = ids[corner];
     if (id >= fractions.length) continue;
     const sign = corner < split ? 1 : -1;
-    const distance = sign * (dot(normal, sub(points[corner], origin)) - plane) - eps;
+    const distance = sign * (dot(normal, relative[corner]) - plane) - eps;
     const delta = sign * dot(normal, motion[corner]);
     if (delta >= 0 || distance + delta >= 0) continue;
     fractions[id] = Math.min(fractions[id], clamp(DAT_GAMMA * distance / -delta, 0, 1));

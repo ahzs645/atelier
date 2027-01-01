@@ -1,3 +1,4 @@
+import { watchConnection } from './connection';
 import { createWriteQueue, DraftConflictError } from './revisions';
 
 export interface LocalDocumentStoreOptions {
@@ -111,32 +112,50 @@ export class LocalDocumentStore<T> {
   private async change(
     id: string,
     next: StoredDocument<T> | null,
-    expected?: string,
+    options: { expectedRevision?: string; autosaveActive?: () => boolean } = {},
   ): Promise<void> {
     const database = await this.open();
+    const { expectedRevision, autosaveActive } = options;
+    if (autosaveActive && !autosaveActive()) return;
     const transaction = database.transaction(DOCUMENTS_STORE, 'readwrite');
     const store = transaction.objectStore(DOCUMENTS_STORE);
     const write = () => next ? store.put(next) : store.delete(id);
-    if (!this.#guardWrites) {
+    if (!this.#guardWrites && !autosaveActive) {
       write();
       await transactionDone(transaction);
       return;
     }
-    const previous = expected ?? this.#opened.get(id)?.revision;
+    const previous = expectedRevision ?? this.#opened.get(id)?.revision;
     const request = store.get(id) as IDBRequest<StoredDocument<T> | undefined>;
     let conflict = false;
+    let cancelled = false;
+    let writeError: unknown;
     request.onsuccess = () => {
+      if (autosaveActive && !autosaveActive()) {
+        cancelled = true;
+        return;
+      }
       const current = request.result;
       // Only a new save can create a missing record. A stale tab may never
       // recreate a deleted draft or overwrite a draft it hasn't opened.
-      if (current ? revisionOf(current) !== previous : previous !== undefined || !next) {
+      if (this.#guardWrites && (current ? revisionOf(current) !== previous : previous !== undefined || !next)) {
         conflict = true;
         return;
       }
-      write();
+      // Preserve the current name without a separate, racy read before autosave.
+      if (autosaveActive && next && current) next.name = current.name;
+      try {
+        write();
+      } catch (error) {
+        writeError = error;
+        transaction.abort();
+      }
     };
-    await transactionDone(transaction);
+    await transactionDone(transaction).catch((error: unknown) => {
+      throw writeError ?? error;
+    });
     if (conflict) throw new DraftConflictError();
+    if (cancelled || !this.#guardWrites) return;
     if (next) {
       const { name, updatedAt, revision } = next;
       this.#opened.set(id, { id, name, updatedAt, revision });
@@ -150,13 +169,24 @@ export class LocalDocumentStore<T> {
     name: string,
     snapshot: T,
   ): Promise<LocalDocumentMetadata> {
-    const write = async () => {
-      const metadata: LocalDocumentMetadata = { id, name, updatedAt: new Date().toISOString() };
-      if (this.#guardWrites) metadata.revision = versionId();
-      await this.change(id, plain({ ...metadata, snapshot }));
-      return metadata;
-    };
-    return this.#guardWrites ? this.#queue.enqueue(write) : write();
+    return this.saveRecord(id, name, snapshot);
+  }
+
+  private async saveRecord(
+    id: string,
+    name: string,
+    snapshot: T,
+    autosaveActive?: () => boolean,
+  ): Promise<LocalDocumentMetadata> {
+    const metadata: LocalDocumentMetadata = { id, name, updatedAt: new Date().toISOString() };
+    if (this.#guardWrites) metadata.revision = versionId();
+    // Capture edits synchronously, before waiting for a queued write or open.
+    const record: StoredDocument<T> = plain({ ...metadata, snapshot });
+    const write = () => this.change(id, record, { autosaveActive });
+    if (this.#guardWrites) await this.#queue.enqueue(write);
+    else await write();
+    metadata.name = record.name;
+    return metadata;
   }
 
   /** A decoder can reject incompatible data before a guarded session
@@ -192,7 +222,7 @@ export class LocalDocumentStore<T> {
 
   /** For an unopened document, pass the revision the user saw in list(). */
   async delete(id: string, expectedRevision?: string): Promise<void> {
-    const remove = () => this.change(id, null, expectedRevision);
+    const remove = () => this.change(id, null, { expectedRevision });
     return this.#guardWrites ? this.#queue.enqueue(remove) : remove();
   }
 
@@ -201,7 +231,6 @@ export class LocalDocumentStore<T> {
     name: string,
     snapshot: T,
   ): Promise<LocalDocumentVersionMetadata> {
-    const database = await this.open();
     const metadata: LocalDocumentVersionMetadata = {
       id: versionId(),
       documentId,
@@ -209,6 +238,7 @@ export class LocalDocumentStore<T> {
       savedAt: new Date().toISOString(),
     };
     const record: StoredDocumentVersion<T> = plain({ ...metadata, snapshot });
+    const database = await this.open();
     const transaction = database.transaction(VERSIONS_STORE, 'readwrite');
     transaction.objectStore(VERSIONS_STORE).put(record);
     await transactionDone(transaction);
@@ -272,14 +302,7 @@ export class LocalDocumentStore<T> {
         clearTimeout(timer);
         timer = null;
       }
-      const existing = this.#guardWrites
-        ? this.#opened.get(documentId) : await this.loadRecord(documentId);
-      if (disposed) return;
-      const metadata = await this.save(
-        documentId,
-        existing?.name ?? documentId,
-        getSnapshot(),
-      );
+      const metadata = await this.saveRecord(documentId, documentId, getSnapshot(), () => !disposed);
       if (!disposed) options.onSaved?.(metadata);
     };
     const schedule = (): void => {
@@ -338,7 +361,7 @@ export class LocalDocumentStore<T> {
     }
     if (this.#database) return this.#database;
 
-    this.#database = new Promise<IDBDatabase>((resolve, reject) => {
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
       let blocked = false;
       const request = indexedDB.open(this.#dbName, this.#version);
       request.onupgradeneeded = () => {
@@ -361,7 +384,6 @@ export class LocalDocumentStore<T> {
           if (this.#disposed) reject(new Error('Document store disposed'));
           return;
         }
-        request.result.onversionchange = () => request.result.close();
         resolve(request.result);
       };
       request.onerror = () =>
@@ -371,6 +393,10 @@ export class LocalDocumentStore<T> {
         reject(new Error('IndexedDB open blocked'));
       };
     });
-    return this.#database;
+    this.#database = opening;
+    watchConnection(opening, () => {
+      if (this.#database === opening) this.#database = null;
+    });
+    return opening;
   }
 }

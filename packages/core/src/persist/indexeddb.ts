@@ -1,5 +1,6 @@
 import type { Id } from '../doc';
 import type { HistoryEntry, HistoryPersistence } from '../history';
+import { watchConnection } from './connection';
 
 export interface IndexedDbHistoryPersistenceOptions {
   dbName?: string;
@@ -34,13 +35,13 @@ export class IndexedDbHistoryPersistence<T = unknown>
     undo: Array<HistoryEntry<T>>,
     redo: Array<HistoryEntry<T>>,
   ): Promise<void> {
-    const database = await this.open();
     const record = this.toPlain({
       docId,
       undo,
       redo,
       savedAt: new Date().toISOString(),
     });
+    const database = await this.open();
 
     await new Promise<void>((resolve, reject) => {
       const transaction = database.transaction(this.#storeName, 'readwrite');
@@ -97,7 +98,7 @@ export class IndexedDbHistoryPersistence<T = unknown>
     }
     if (this.#database) return this.#database;
 
-    this.#database = new Promise<IDBDatabase>((resolve, reject) => {
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
       let blocked = false;
       const request = indexedDB.open(this.#dbName, this.#version);
       request.onupgradeneeded = () => {
@@ -120,7 +121,11 @@ export class IndexedDbHistoryPersistence<T = unknown>
         reject(new Error('IndexedDB open blocked'));
       };
     });
-    return this.#database;
+    this.#database = opening;
+    watchConnection(opening, () => {
+      if (this.#database === opening) this.#database = null;
+    });
+    return opening;
   }
 
   private toPlain(record: StoredHistory<T>): StoredHistory<T> {
