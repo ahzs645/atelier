@@ -87,6 +87,7 @@ export class Viewport {
   private projection: Projection;
   private frame: number | null = null;
   private active = true;
+  private size?: { width: number; height: number; pixelRatio: number };
   private dirty = true;
   private disposed = false;
   private fixed: { width: number; height: number } | null = null;
@@ -171,6 +172,7 @@ export class Viewport {
       if (this.frame !== null) this.view?.cancelAnimationFrame(this.frame);
       this.frame = null;
     } else {
+      this.resize();
       this.invalidate();
     }
   }
@@ -196,10 +198,17 @@ export class Viewport {
 
   resize(): void {
     if (this.disposed) return;
-    const width = this.fixed?.width ?? Math.max(1, this.container.clientWidth);
-    const height = this.fixed?.height ?? Math.max(1, this.container.clientHeight);
+    const measuredWidth = this.fixed?.width ?? this.container.clientWidth;
+    const measuredHeight = this.fixed?.height ?? this.container.clientHeight;
+    // A collapsed pane has no aspect to fit. Keep its last usable view.
+    if (this.size && (!measuredWidth || !measuredHeight)) return;
+    const width = Math.max(1, measuredWidth);
+    const height = Math.max(1, measuredHeight);
     const pixelRatio = this.fixed ? 1 : Math.min(this.view?.devicePixelRatio ?? 1, 2);
-    this.renderer.setPixelRatio(pixelRatio);
+    // The window and a pane observer can report the same layout. Three
+    // resets the drawing buffer even on an unchanged setPixelRatio or setSize.
+    if (this.size?.width === width && this.size.height === height && this.size.pixelRatio === pixelRatio) return;
+    if (this.size?.pixelRatio !== pixelRatio) this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(width, height, false);
     this.camera[cameraRigInternal].resize(width, height);
     this.post[postFxInternal].resize(width, height);
@@ -207,10 +216,12 @@ export class Viewport {
       Math.max(1, Math.round(width * pixelRatio)),
       Math.max(1, Math.round(height * pixelRatio)),
     );
+    this.size = { width, height, pixelRatio };
     this.invalidate();
   }
 
   captureImage(mime = 'image/png'): string {
+    if (!this.active) this.resize();
     this.render();
     this.dirty = false;
     return this.renderer.domElement.toDataURL(mime);
@@ -234,6 +245,7 @@ export class Viewport {
         if (this.fixed !== held) return;
         this.fixed = null;
         this.resize();
+        this.invalidate();
       },
     };
   }
@@ -313,6 +325,6 @@ export class Viewport {
   };
 
   private readonly handleWindowResize = (): void => {
-    this.resize();
+    if (this.active && !this.fixed) this.resize();
   };
 }

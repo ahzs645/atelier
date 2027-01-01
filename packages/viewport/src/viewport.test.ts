@@ -199,3 +199,118 @@ describe('Viewport lifecycle', () => {
     viewport.dispose();
   });
 });
+
+describe('idle viewport size and recovery', () => {
+  function fixture() {
+    const container = document.createElement('div');
+    function layout(width: number, height: number) {
+      Object.defineProperties(container, {
+        clientWidth: { configurable: true, value: width },
+        clientHeight: { configurable: true, value: height },
+      });
+    }
+    layout(640, 320);
+    const canvas = document.createElement('canvas');
+    vi.spyOn(canvas, 'toDataURL').mockReturnValue('image');
+    const renderer = {
+      domElement: canvas, shadowMap: {}, render: vi.fn(), dispose: vi.fn(),
+      setSize: vi.fn(), setPixelRatio: vi.fn(),
+    };
+    const frames = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(fn => {
+      frames.set(++id, fn);
+      return id;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(key => { frames.delete(key); });
+    function paint() {
+      const queued = [...frames.values()];
+      frames.clear();
+      queued.forEach(fn => fn(16));
+    }
+    const viewport = new Viewport({
+      container, postProcessing: false,
+      rendererFactory: () => renderer as unknown as THREE.WebGLRenderer,
+    });
+    paint();
+    return { viewport, renderer, layout, frames, paint };
+  }
+
+  it('avoids repeated canvas resets and paints when window and pane observers report the same size', () => {
+    const { viewport, renderer, layout, frames, paint } = fixture();
+    try {
+      viewport.resize();
+      window.dispatchEvent(new Event('resize'));
+      expect(renderer.setSize).toHaveBeenCalledOnce();
+      expect(renderer.setPixelRatio).toHaveBeenCalledOnce();
+      expect(frames.size).toBe(0);
+      layout(300, 250);
+      window.dispatchEvent(new Event('resize'));
+      viewport.resize();
+      paint();
+      expect(renderer.setSize).toHaveBeenCalledTimes(2);
+      expect(renderer.setPixelRatio).toHaveBeenCalledOnce();
+      expect((viewport.camera.camera as THREE.PerspectiveCamera).aspect).toBe(1.2);
+      expect(renderer.render).toHaveBeenCalledTimes(2);
+      expect(frames.size).toBe(0);
+    } finally { viewport.dispose(); }
+  });
+
+  it('keeps a collapsed pane intact and picks up the latest layout on return', () => {
+    const { viewport, renderer, layout, frames, paint } = fixture();
+    try {
+      viewport.setActive(false);
+      layout(0, 0);
+      viewport.resize();
+      expect((viewport.camera.camera as THREE.PerspectiveCamera).aspect).toBe(2);
+      layout(320, 250);
+      window.dispatchEvent(new Event('resize'));
+      layout(250, 400);
+      window.dispatchEvent(new Event('resize'));
+      expect(renderer.setSize).toHaveBeenCalledOnce();
+      expect(frames.size).toBe(0);
+      viewport.setActive(true);
+      paint();
+      expect(renderer.setSize).toHaveBeenLastCalledWith(250, 400, false);
+      expect(renderer.setSize).toHaveBeenCalledTimes(2);
+      expect((viewport.camera.camera as THREE.PerspectiveCamera).aspect).toBe(.625);
+      expect(renderer.render).toHaveBeenCalledTimes(2);
+      expect(frames.size).toBe(0);
+    } finally { viewport.dispose(); }
+  });
+
+  it('can capture while paused and redraw after a film of the same size', () => {
+    const { viewport, renderer, layout, frames, paint } = fixture();
+    try {
+      viewport.setActive(false);
+      layout(500, 300);
+      window.dispatchEvent(new Event('resize'));
+      expect(viewport.captureImage()).toBe('image');
+      expect(renderer.setSize).toHaveBeenLastCalledWith(500, 300, false);
+      expect(frames.size).toBe(0);
+      viewport.setActive(true);
+      paint();
+      const film = viewport.fixFrames(500, 300);
+      film.render();
+      renderer.render.mockClear();
+      film.end();
+      paint();
+      expect(renderer.render).toHaveBeenCalledOnce();
+      expect(frames.size).toBe(0);
+    } finally { viewport.dispose(); }
+  });
+
+  it('parks a failed frame and accepts a later invalidation', () => {
+    const { viewport, renderer, frames, paint } = fixture();
+    try {
+      renderer.render.mockImplementationOnce(() => { throw new Error('Failed draw'); });
+      viewport.invalidate();
+      expect(paint).toThrow('Failed draw');
+      expect(frames.size).toBe(0);
+      viewport.invalidate();
+      paint();
+      expect(renderer.render).toHaveBeenCalledTimes(3);
+      expect(frames.size).toBe(0);
+    } finally { viewport.dispose(); }
+  });
+});
